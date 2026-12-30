@@ -31,6 +31,7 @@ install -m 644 "$LINUX/radiova.desktop" "$PKG/usr/share/applications/radiova.des
 install -m 644 "$ROOT/resources/radiova-icon.png" \
     "$PKG/usr/share/icons/hicolor/512x512/apps/radiova.png"
 install -m 644 "$ROOT/../LICENSE" "$PKG/usr/share/doc/radiova/copyright"
+install -m 644 "$ROOT/third_party/quickjs/LICENSE" "$PKG/usr/share/doc/radiova/quickjs-license"
 
 # Shared libraries come from the binary. Qt plugins and the SQLite driver are
 # loaded at runtime, so they are named here as well.

@@ -2,6 +2,7 @@
 
 #include "DicomQueryServer.h"
 #include "SelfSignedCertificate.h"
+#include "../core/DicomDocument.h"
 #include "../core/DatabaseStore.h"
 #include "../core/DicomImageReader.h"
 
@@ -667,6 +668,12 @@ private:
             if (body.isEmpty())
                 body = QStringLiteral("<h1>%1</h1><p>%2, %3</p><div class=\"series\">")
                            .arg(record.displayPatient().toHtmlEscaped(), record.studyDescription.toHtmlEscaped(), record.displayDate().toHtmlEscaped());
+            if (record.rows <= 0) { // a report or PDF, not images
+                body += QStringLiteral("<a href=\"%1\">%2<br>%3</a>")
+                            .arg(link(QStringLiteral("/view?series="), record.seriesKey), record.modality.toHtmlEscaped(),
+                                 record.seriesDescription.isEmpty() ? QStringLiteral("Document") : record.seriesDescription.toHtmlEscaped());
+                continue;
+            }
             body += QStringLiteral("<a href=\"%1\"><img loading=\"lazy\" alt=\"\" src=\"%2\"><br>%3 %4<br>%5 images</a>")
                         .arg(link(QStringLiteral("/view?series="), record.seriesKey), link(QStringLiteral("/image?size=200&amp;series="), record.seriesKey),
                              record.modality.toHtmlEscaped(), record.seriesDescription.toHtmlEscaped(), QString::number(record.imageCount()));
@@ -697,9 +704,33 @@ private:
         return {};
     }
 
+    static Reply document(const StudyRecord &record, const QString &back)
+    {
+        const QString path = record.filePaths.value(0);
+        if (DicomDocument::kindOf(path) == DicomDocument::Kind::Pdf) {
+            Reply reply;
+            reply.type = "application/pdf";
+            reply.body = DicomDocument::pdf(path);
+            return reply.body.isEmpty() ? plain(404) : reply;
+        }
+        QString report = DicomDocument::reportHtml(path);
+        if (report.isEmpty())
+            return plain(404);
+        // Keep what is inside the body of the report's own page.
+        const qsizetype open = report.indexOf(QLatin1String("<body"));
+        const qsizetype start = open < 0 ? 0 : report.indexOf(QLatin1Char('>'), open) + 1;
+        const qsizetype end = report.lastIndexOf(QLatin1String("</body>"));
+        report = report.mid(start, end < start ? -1 : end - start);
+        return html(record.displayPatient(), QStringLiteral("<p><a href=\"") + back + QStringLiteral("\">Back to study</a></p>") + report);
+    }
+
     Reply viewerPage(const Request &request)
     {
         const QString key = value(request, "series");
+        for (const StudyRecord &record : records()) {
+            if (record.seriesKey == key && record.rows <= 0)
+                return document(record, link(QStringLiteral("/study?uid="), studyKey(record)));
+        }
         const auto images = reader(key);
         if (!images)
             return plain(404);

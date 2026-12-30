@@ -1,5 +1,7 @@
 #include "TestDicom.h"
 
+#include <dcmtk/dcmsr/dsrdoc.h>
+
 #include "core/DatabaseStore.h"
 #include "core/DicomNetworkClient.h"
 #include "core/DicomScanner.h"
@@ -43,6 +45,9 @@ int dicomFiles(const QString &folder)
     return count;
 }
 }
+
+const char kReportStudy[] = "1.2.826.0.1.3680043.9.7777.70";
+const char kReportSeries[] = "1.2.826.0.1.3680043.9.7777.70.1";
 
 // Query, retrieve and the web server against a real Radiova listener.
 class NetworkTests : public QObject
@@ -102,6 +107,21 @@ private slots:
                 QVERIFY(image.write(output("in") + QStringLiteral("/%1-%2.dcm").arg(number).arg(i)));
             }
         }
+        {
+            DSRDocument report(DSRTypes::DT_BasicTextSR);
+            DSRDocumentTree &tree = report.getTree();
+            tree.addContentItem(DSRTypes::RT_isRoot, DSRTypes::VT_Container);
+            tree.getCurrentContentItem().setConceptName(DSRCodedEntryValue("121111", "DCM", "Summary"));
+            tree.addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Text, DSRTypes::AM_belowCurrent);
+            tree.getCurrentContentItem().setConceptName(DSRCodedEntryValue("121071", "DCM", "Finding"));
+            tree.getCurrentContentItem().setStringValue("All clear <script>alert(1)</script>");
+            DcmFileFormat file;
+            QVERIFY(report.write(*file.getDataset()).good());
+            file.getDataset()->putAndInsertString(DCM_StudyInstanceUID, kReportStudy);
+            file.getDataset()->putAndInsertString(DCM_SeriesInstanceUID, kReportSeries);
+            file.getDataset()->putAndInsertString(DCM_PatientName, "TEST^REPORT");
+            QVERIFY(file.saveFile((output("in") + QStringLiteral("/report.dcm")).toLocal8Bit().constData(), EXS_LittleEndianExplicit).good());
+        }
         const QString database = output("radiova.sqlite");
         {
             DatabaseStore store(QStringLiteral("setup"));
@@ -142,6 +162,11 @@ private slots:
         QString error;
         QVector<RemoteStudy> studies;
         QVERIFY2(DicomNetworkClient::findStudies(m_node, {}, studies, &error), qPrintable(error));
+        QCOMPARE(studies.size(), 2); // the images and the report
+        StudyQueryFilter filter;
+        filter.patientId = QStringLiteral("T-1");
+        studies.clear();
+        QVERIFY2(DicomNetworkClient::findStudies(m_node, filter, studies, &error), qPrintable(error));
         QCOMPARE(studies.size(), 1);
         QVector<RemoteSeries> found;
         QVERIFY2(DicomNetworkClient::findSeries(m_node, kStudy, found, &error), qPrintable(error));
@@ -199,6 +224,18 @@ private slots:
         QVERIFY(qGray(image.pixel(15, 3)) > qGray(image.pixel(2, 3)) + 100);
         QCOMPARE(status(request(QStringLiteral("/image?series=../../etc/passwd"))), 404);
         QCOMPARE(status(request(QStringLiteral("/image?index=99&series=") + series(1))), 404);
+    }
+
+    void webShowsReports()
+    {
+        const QByteArray study = request(QStringLiteral("/study?uid=") + QLatin1String(kReportStudy))->readAll();
+        QVERIFY(study.contains(kReportSeries));
+        QVERIFY(!study.contains("/image?"));
+        QNetworkReply *reply = request(QStringLiteral("/view?series=") + QLatin1String(kReportSeries));
+        QCOMPARE(status(reply), 200);
+        const QByteArray body = reply->readAll();
+        QVERIFY(body.contains("All clear"));
+        QVERIFY(!body.contains("<script>alert"));
     }
 
     void dicomWebFindsAndSendsFiles()
