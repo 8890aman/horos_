@@ -2,10 +2,12 @@
 #include <QPointer>
 #include <dcmtk/dcmdata/dctk.h>
 
+#include "../core/FileConverter.h"
 #include "../core/BatchExporter.h"
 #include "PrintDialog.h"
 #include "../core/DicomScanner.h"
 #include "../core/DicomTagEditor.h"
+#include "../core/DicomText.h"
 #include "../core/EmailSender.h"
 #include "../core/MediaBurner.h"
 #include "../net/WebServer.h"
@@ -128,8 +130,7 @@ namespace
 
 // ---------------------------------------------------------------------------
 // Generic DICOM tag write-back for tags outside DicomTagEditor::Field
-// (study merge, patient identity unification). gdcm::Attribute needs
-// compile-time tags, so dispatch on the runtime tag id here.
+// (study merge, patient identity unification).
 // ---------------------------------------------------------------------------
 
 struct FileTagEdit
@@ -138,32 +139,6 @@ struct FileTagEdit
     unsigned short element;
     QString value;
 };
-
-bool applyTagToDataSet(gdcm::DataSet &ds, unsigned short group, unsigned short element, const QByteArray &value)
-{
-#define RADIOVA_TAG_CASE(G, E) \
-    if (group == G && element == E) { \
-        gdcm::Attribute<G, E> attribute; \
-        attribute.SetValue(value.constData()); \
-        ds.Replace(attribute.GetAsDataElement()); \
-        return true; \
-    }
-    RADIOVA_TAG_CASE(0x0008, 0x0020) // Study Date
-    RADIOVA_TAG_CASE(0x0008, 0x0030) // Study Time
-    RADIOVA_TAG_CASE(0x0008, 0x0050) // Accession Number
-    RADIOVA_TAG_CASE(0x0008, 0x0080) // Institution Name
-    RADIOVA_TAG_CASE(0x0008, 0x0090) // Referring Physician's Name
-    RADIOVA_TAG_CASE(0x0008, 0x1030) // Study Description
-    RADIOVA_TAG_CASE(0x0008, 0x103e) // Series Description
-    RADIOVA_TAG_CASE(0x0010, 0x0010) // Patient's Name
-    RADIOVA_TAG_CASE(0x0010, 0x0020) // Patient ID
-    RADIOVA_TAG_CASE(0x0010, 0x0030) // Patient's Birth Date
-    RADIOVA_TAG_CASE(0x0010, 0x0040) // Patient's Sex
-    RADIOVA_TAG_CASE(0x0020, 0x000d) // Study Instance UID
-    RADIOVA_TAG_CASE(0x0020, 0x0010) // Study ID
-    return false;
-#undef RADIOVA_TAG_CASE
-}
 
 bool backupDicomFile(const QString &path)
 {
@@ -197,16 +172,22 @@ FileWriteResult writeTagsToFiles(const QStringList &filePaths, const QVector<Fil
             result.errors << QStringLiteral("Could not read %1").arg(path);
             continue;
         }
+        gdcm::File &file = reader.GetFile();
+        gdcm::DataSet &ds = file.GetDataSet();
+        const bool fits = std::all_of(edits.begin(), edits.end(), [&ds](const FileTagEdit &edit) {
+            return DicomText::put(ds, gdcm::Tag(edit.group, edit.element), edit.value);
+        });
+        if (!fits) {
+            ++result.filesFailed;
+            result.errors << QStringLiteral("%1 cannot hold these letters: it uses the character set %2")
+                                 .arg(path, QString::fromLatin1(DicomText::characterSet(ds)));
+            continue;
+        }
         if (!backupDicomFile(path)) {
             ++result.filesFailed;
             result.errors << QStringLiteral("Could not create backup for %1 — file left unchanged").arg(path);
             continue;
         }
-
-        gdcm::File &file = reader.GetFile();
-        gdcm::DataSet &ds = file.GetDataSet();
-        for (const FileTagEdit &edit : edits)
-            applyTagToDataSet(ds, edit.group, edit.element, edit.value.toUtf8());
 
         gdcm::Writer writer;
         writer.SetFileName(path.toUtf8().constData());
@@ -1423,7 +1404,10 @@ void MainWindow::importByUser(const QStringList &paths)
     QSet<QString> before;
     for (const StudyRecord &record : std::as_const(m_records))
         before.insert(record.seriesKey);
-    scanAndPopulate(paths);
+    const QStringList readable = convertForeignFiles(paths);
+    if (readable.isEmpty())
+        return;
+    scanAndPopulate(readable);
     if (!QSettings().value(QStringLiteral("general/openViewerOnImport"), false).toBool())
         return;
     for (const StudyRecord &record : std::as_const(m_records)) {
@@ -1432,6 +1416,102 @@ void MainWindow::importByUser(const QStringList &paths)
             return;
         }
     }
+}
+
+QStringList MainWindow::convertForeignFiles(const QStringList &paths)
+{
+    QStringList readable, foreign;
+    for (const QString &path : paths)
+        (QFileInfo(path).isFile() && FileConverter::kindOf(path) != FileConverter::Kind::None ? foreign : readable) << path;
+    if (foreign.isEmpty())
+        return readable;
+    if (!m_database.isOpen()) {
+        QMessageBox::warning(this, QStringLiteral("Import"), QStringLiteral("The database is not open, so these files cannot be converted."));
+        return readable;
+    }
+
+    // These files do not say reliably whose they are.
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Whose Files Are These?"));
+    auto *form = new QFormLayout(&dialog);
+    auto *about = new QLabel(foreign.size() == 1 ? QStringLiteral("%1 is not a DICOM file. Radiova will make a DICOM copy for this patient.").arg(QFileInfo(foreign.first()).fileName())
+                                                 : QStringLiteral("These %1 files are not DICOM files. Radiova will make DICOM copies for this patient.").arg(foreign.size()), &dialog);
+    about->setTextFormat(Qt::PlainText);
+    about->setWordWrap(true);
+    form->addRow(about);
+    auto *where = new QComboBox(&dialog);
+    where->addItem(QStringLiteral("New study"));
+    const StudyRecord *chosen = selectedRecord();
+    const StudyRecord study = chosen ? *chosen : StudyRecord();
+    if (chosen && !study.studyInstanceUid.isEmpty())
+        where->addItem(QStringLiteral("Add to %1, %2").arg(study.displayPatient(), study.displayStudy()));
+    auto *name = new QLineEdit(&dialog);
+    auto *id = new QLineEdit(&dialog);
+    auto *description = new QLineEdit(&dialog);
+    auto *modality = new QComboBox(&dialog);
+    modality->addItems({QStringLiteral("MR"), QStringLiteral("CT"), QStringLiteral("PT"), QStringLiteral("OT")});
+    form->addRow(QStringLiteral("Study:"), where);
+    form->addRow(QStringLiteral("Patient name:"), name);
+    form->addRow(QStringLiteral("Patient ID:"), id);
+    form->addRow(QStringLiteral("Study description:"), description);
+    form->addRow(QStringLiteral("Volumes were made by:"), modality);
+    const bool volumes = std::any_of(foreign.cbegin(), foreign.cend(), [](const QString &path) { return FileConverter::kindOf(path) == FileConverter::Kind::Nifti; });
+    form->setRowVisible(modality, volumes);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    const auto refresh = [=]() {
+        const bool fresh = where->currentIndex() == 0;
+        for (QLineEdit *field : {name, id, description})
+            field->setEnabled(fresh);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!fresh || (!name->text().trimmed().isEmpty() && !id->text().trimmed().isEmpty()));
+    };
+    connect(where, &QComboBox::currentIndexChanged, &dialog, refresh);
+    connect(name, &QLineEdit::textChanged, &dialog, refresh);
+    connect(id, &QLineEdit::textChanged, &dialog, refresh);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    refresh();
+    if (dialog.exec() != QDialog::Accepted)
+        return readable;
+
+    FileConverter::Patient patient;
+    int number = 9000;
+    if (where->currentIndex() == 0) {
+        patient.name = name->text().trimmed();
+        patient.id = id->text().trimmed();
+        patient.studyDescription = description->text().trimmed();
+        patient.studyInstanceUid = FileConverter::newUid();
+    } else {
+        patient.name = study.patientName;
+        patient.id = study.patientId;
+        patient.birthDate = study.patientBirthDate;
+        patient.studyInstanceUid = study.studyInstanceUid;
+        patient.studyDescription = study.studyDescription;
+        patient.studyDate = study.studyDate;
+        patient.studyTime = study.studyTime;
+        patient.accessionNumber = study.accessionNumber;
+        for (const StudyRecord &record : std::as_const(m_records)) {
+            if (record.studyInstanceUid == study.studyInstanceUid)
+                number = std::max(number, record.seriesNumber.toInt());
+        }
+    }
+    patient.modality = modality->currentText();
+    QStringList failed;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    for (const QString &path : std::as_const(foreign)) {
+        const QString folder = QDir(m_database.dataDirectory()).filePath(FileConverter::newUid());
+        QString error;
+        if (FileConverter::convert(path, patient, ++number, folder, &error).isEmpty()) {
+            failed << QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), error);
+            QDir().rmdir(folder);
+        } else {
+            readable << folder;
+        }
+    }
+    QApplication::restoreOverrideCursor();
+    if (!failed.isEmpty())
+        QMessageBox::warning(this, QStringLiteral("Import"), QStringLiteral("These files could not be imported:\n\n%1").arg(failed.join(QLatin1Char('\n'))));
+    return readable;
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
@@ -1455,7 +1535,7 @@ void MainWindow::dropEvent(QDropEvent *event)
 
 void MainWindow::importFiles()
 {
-    const QStringList files = QFileDialog::getOpenFileNames(this, QStringLiteral("Import DICOM files"), QString(), QStringLiteral("DICOM and medical image files (*.dcm *.ima *);;All files (*)"));
+    const QStringList files = QFileDialog::getOpenFileNames(this, QStringLiteral("Import Files"), QString(), QStringLiteral("All files (*);;DICOM files (*.dcm *.ima);;NIfTI volumes (*.nii *.nii.gz *.hdr);;Pictures and PDF (*.jpg *.jpeg *.png *.gif *.bmp *.tif *.tiff *.webp *.pdf)"));
     if (!files.isEmpty())
         importByUser(files);
 }

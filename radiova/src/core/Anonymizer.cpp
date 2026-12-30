@@ -1,83 +1,149 @@
 #include "Anonymizer.h"
 
-#include <gdcmAnonymizer.h>
-#include <gdcmByteValue.h>
-#include <gdcmDataElement.h>
+#include "DicomText.h"
+
+#include <dcmtk/config/osconfig.h>
+#include <dcmtk/dcmdata/dctk.h>
+
 #include <gdcmDataSet.h>
 #include <gdcmFile.h>
 #include <gdcmReader.h>
 #include <gdcmTag.h>
-#include <gdcmUIDGenerator.h>
-#include <gdcmVR.h>
-#include <gdcmWriter.h>
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
-#include <QHash>
+#include <QSet>
 
 namespace
 {
-
-// Identifying tags that are always emptied (in addition to the ones the
-// caller replaces with custom values).
-const gdcm::Tag kClearedTags[] = {
-    gdcm::Tag(0x0008, 0x0081), // Institution Address
-    gdcm::Tag(0x0008, 0x0090), // Referring Physician's Name
-    gdcm::Tag(0x0008, 0x0092), // Referring Physician's Address
-    gdcm::Tag(0x0008, 0x0094), // Referring Physician's Telephone Numbers
-    gdcm::Tag(0x0008, 0x1048), // Physician(s) of Record
-    gdcm::Tag(0x0008, 0x1049), // Physician(s) of Record Identification
-    gdcm::Tag(0x0008, 0x1050), // Performing Physicians' Name
-    gdcm::Tag(0x0008, 0x1060), // Name of Physician(s) Reading Study
-    gdcm::Tag(0x0008, 0x1070), // Operators' Name
-    gdcm::Tag(0x0008, 0x1080), // Admitting Diagnoses Description
-    gdcm::Tag(0x0032, 0x1032), // Requesting Physician
-    gdcm::Tag(0x0032, 0x1060), // Requested Procedure Description
-    gdcm::Tag(0x0010, 0x1000), // Other Patient IDs
-    gdcm::Tag(0x0010, 0x1001), // Other Patient Names
-    gdcm::Tag(0x0010, 0x1040), // Patient's Address
-    gdcm::Tag(0x0010, 0x1050), // Insurance Plan Identification
-    gdcm::Tag(0x0010, 0x1090), // Medical Record Locator
-    gdcm::Tag(0x0010, 0x2154), // Patient's Telephone Numbers
-    gdcm::Tag(0x0010, 0x4000), // Patient Comments
-};
-
-const gdcm::Tag kDateTags[] = {
-    gdcm::Tag(0x0008, 0x0020), // Study Date
-    gdcm::Tag(0x0008, 0x0021), // Series Date
-    gdcm::Tag(0x0008, 0x0022), // Acquisition Date
-    gdcm::Tag(0x0008, 0x0023), // Content Date
-    gdcm::Tag(0x0008, 0x002a), // Acquisition DateTime
-    gdcm::Tag(0x0008, 0x0030), // Study Time
-    gdcm::Tag(0x0008, 0x0031), // Series Time
-    gdcm::Tag(0x0008, 0x0032), // Acquisition Time
-    gdcm::Tag(0x0008, 0x0033), // Content Time
-    gdcm::Tag(0x0008, 0x0201), // Timezone Offset From UTC
-};
-
-const gdcm::Tag kUidTags[] = {
-    gdcm::Tag(0x0008, 0x0018), // SOP Instance UID
-    gdcm::Tag(0x0020, 0x000d), // Study Instance UID
-    gdcm::Tag(0x0020, 0x000e), // Series Instance UID
-    gdcm::Tag(0x0020, 0x0052), // Frame of Reference UID
-    gdcm::Tag(0x0020, 0x0200), // Synchronization Frame of Reference UID
-};
-
-QString tagValue(const gdcm::DataSet &ds, const gdcm::Tag &tag)
+// Text that says who, where or by whom, besides the names, dates, long texts
+// and private tags, which are removed by their kind.
+const QSet<quint32> &identifyingTags()
 {
-    if (!ds.FindDataElement(tag))
-        return {};
-    const gdcm::ByteValue *bv = ds.GetDataElement(tag).GetByteValue();
-    if (!bv || !bv->GetPointer() || bv->GetLength() == 0)
-        return {};
-    QByteArray bytes(bv->GetPointer(), static_cast<int>(bv->GetLength()));
-    while (bytes.endsWith('\0') || bytes.endsWith(' '))
-        bytes.chop(1);
-    return QString::fromLatin1(bytes).trimmed();
+    static const QSet<quint32> tags{
+        0x00080050, // Accession Number
+        0x00080054, // Retrieve AE Title
+        0x00080080, 0x00080081, 0x00080082, // Institution
+        0x00080092, 0x00080094, 0x00080096, // Referring Physician
+        0x00080201, // Timezone
+        0x00081010, // Station Name
+        0x00081040, 0x00081041, // Department
+        0x00081049, 0x00081052, 0x00081062, 0x00081072, // Physicians and operators
+        0x00081080, 0x00081084, // Admitting Diagnoses
+        0x00081195, // Transaction
+        0x00100020, 0x00100021, 0x00100024, // Patient ID
+        0x00100026, 0x00100050, 0x00100101, 0x00100102,
+        0x00101000, 0x00101002, // Other IDs
+        0x00101040, 0x00101050, 0x00101080, 0x00101081, 0x00101090, 0x00101100, // Address, insurance, military, record
+        0x00102000, 0x00102110, // Alerts and allergies
+        0x00102150, 0x00102152, 0x00102154, 0x00102155, // Residence and telephone
+        0x00102160, 0x00102180, 0x001021f0, // Ethnic group, occupation, religion
+        0x00102299, // Responsible organisation
+        0x00120060, 0x00120031, 0x00120040, 0x00120042, // Trial site and subject
+        0x00181000, 0x00181002, 0x00181004, 0x00181005, 0x00181007, 0x00181008, 0x0018700a, // Serial numbers
+        0x00200010, // Study ID
+        0x00321020, 0x00321021, 0x00321030, 0x00321033, 0x00321060, 0x00321064, // Request
+        0x00380010, 0x00380011, 0x00380014, 0x00380060, 0x00380062, 0x00380300, 0x00380400, 0x00380500, // Visit
+        0x00400001, 0x00400007, 0x00400009, 0x00400010, 0x00400011, 0x00400012, // Scheduled step
+        0x00400241, 0x00400242, 0x00400243, 0x00400253, 0x00400254, 0x00400275, // Performed step
+        0x00401001, 0x00401002, 0x00401004, 0x00401005, 0x0040100a, 0x00401101, 0x00401102, 0x00401103, 0x00401104, // Requested procedure
+        0x00402008, 0x00402009, 0x00402010, 0x00402016, 0x00402017, 0x00403001, // Order
+        0x0040a027, 0x0040a073, 0x0040a078, 0x0040a088, // Verifying people
+        0x00700084, 0x00700086, // Presentation creator
+        0x00880140, 0x00880904, 0x00880906, 0x00880910, 0x00880912, // Topics
+        0x04000100, 0x04000402, 0x04000403, 0x04000404, 0x04000550, 0x04000561, // Signatures and earlier values
+    };
+    return tags;
 }
 
-QByteArray latin(const QString &s) { return s.toLatin1(); }
+bool isGraphic(quint16 group)
+{
+    // Old curves and overlays can hold drawn-in names.
+    return (group >= 0x5000 && group <= 0x501e) || (group >= 0x6000 && group <= 0x601e);
+}
 
+class Cleaner
+{
+public:
+    Cleaner(const Anonymizer::Options &options, std::function<QString(const QString &)> uid)
+        : m_options(options)
+        , m_uid(std::move(uid))
+    {
+    }
+
+    // Every level of the file, not only the first.
+    void clean(DcmItem &item) const
+    {
+        QVector<DcmTagKey> remove;
+        for (DcmObject *object = item.nextInContainer(nullptr); object; object = item.nextInContainer(object)) {
+            auto *element = static_cast<DcmElement *>(object);
+            const DcmTagKey tag = element->getTag();
+            if (tag.getGroup() & 1) {
+                if (m_options.removePrivateTags)
+                    remove << tag;
+                continue;
+            }
+            const quint32 key = (quint32(tag.getGroup()) << 16) | tag.getElement();
+            if (isGraphic(tag.getGroup()) || identifyingTags().contains(key)) {
+                remove << tag;
+                continue;
+            }
+            if (element->ident() == EVR_SQ) {
+                auto *sequence = static_cast<DcmSequenceOfItems *>(element);
+                for (unsigned long i = 0; i < sequence->card(); ++i)
+                    clean(*sequence->getItem(i));
+                continue;
+            }
+            switch (element->ident()) {
+            case EVR_PN:
+            case EVR_LT:
+            case EVR_ST:
+            case EVR_UT:
+            case EVR_UR:
+            case EVR_UN:
+                remove << tag;
+                break;
+            case EVR_DA:
+            case EVR_DT:
+            case EVR_TM:
+                if (!m_options.keepDates || tag == DCM_PatientBirthDate || tag == DCM_PatientBirthTime)
+                    remove << tag;
+                break;
+            case EVR_UI:
+                if (!m_options.keepUIDs)
+                    replaceUids(*element);
+                break;
+            default:
+                break;
+            }
+        }
+        for (const DcmTagKey &tag : std::as_const(remove))
+            item.findAndDeleteElement(tag);
+    }
+
+private:
+    void replaceUids(DcmElement &element) const
+    {
+        OFString text;
+        if (element.getOFStringArray(text).bad() || text.empty())
+            return;
+        QStringList uids = QString::fromLatin1(text.c_str()).split(QLatin1Char('\\'));
+        bool changed = false;
+        for (QString &uid : uids) {
+            // DICOM's own numbers say what kind of object it is, not whose.
+            if (uid.isEmpty() || uid.startsWith(QLatin1String("1.2.840.10008.")))
+                continue;
+            uid = m_uid(uid);
+            changed = true;
+        }
+        if (changed)
+            element.putString(uids.join(QLatin1Char('\\')).toLatin1().constData());
+    }
+
+    const Anonymizer::Options &m_options;
+    std::function<QString(const QString &)> m_uid;
+};
 } // namespace
 
 Anonymizer::Anonymizer(QObject *parent)
@@ -85,107 +151,107 @@ Anonymizer::Anonymizer(QObject *parent)
 {
 }
 
-QString Anonymizer::anonymize(const StudyRecord &record, const Options &options, const QString &destDir,
-                              const ProgressCallback &progressCb)
+QString Anonymizer::replacementUid(const QString &uid)
 {
-    QDir dir;
-    if (!dir.mkpath(destDir))
-        return QStringLiteral("Could not create destination directory %1").arg(destDir);
+    QString &mapped = m_uids[uid];
+    if (mapped.isEmpty()) {
+        char buffer[100];
+        mapped = QString::fromLatin1(dcmGenerateUniqueIdentifier(buffer, SITE_INSTANCE_UID_ROOT));
+    }
+    return mapped;
+}
 
-    const QString name = options.patientName.isEmpty() ? QStringLiteral("ANONYMOUS") : options.patientName;
-    const QString id = options.patientId.isEmpty() ? QStringLiteral("ANON") : options.patientId;
+QString Anonymizer::anonymizeFile(const QString &path, const Options &options, const QString &destination)
+{
+    DcmFileFormat file;
+    OFCondition status = file.loadFile(OFFilename(path.toUtf8().constData(), OFTrue));
+    if (status.good())
+        status = file.loadAllDataIntoMemory();
+    if (status.bad())
+        return QStringLiteral("Could not read %1").arg(path);
+    DcmDataset &dataset = *file.getDataset();
+    OFString sopClass;
+    dataset.findAndGetOFString(DCM_SOPClassUID, sopClass);
+    const QString kind = QString::fromLatin1(sopClass.c_str());
+    if (kind.startsWith(QLatin1String("1.2.840.10008.5.1.4.1.1.88.")) || kind.startsWith(QLatin1String("1.2.840.10008.5.1.4.1.1.104.")))
+        return QStringLiteral("%1 is a report. Its text can name the patient, so it was left out.").arg(QFileInfo(path).fileName());
+    OFString burned;
+    dataset.findAndGetOFString(DCM_BurnedInAnnotation, burned);
+    if (burned == "YES")
+        return QStringLiteral("%1 has writing in the picture itself, which can name the patient, so it was left out.").arg(QFileInfo(path).fileName());
 
-    // Consistent UID remapping table shared by every file of this call.
-    gdcm::UIDGenerator uidGen;
-    QHash<QString, QString> uidMap;
-    auto remapUid = [&uidGen, &uidMap](const QString &uid) -> QString {
-        QString &mapped = uidMap[uid];
-        if (mapped.isEmpty())
-            mapped = QString::fromLatin1(uidGen.Generate());
-        return mapped;
+    Cleaner(options, [this](const QString &uid) { return replacementUid(uid); }).clean(dataset);
+
+    const auto text = [&dataset](const DcmTagKey &tag, const QString &value) {
+        OFString set;
+        dataset.findAndGetOFStringArray(DCM_SpecificCharacterSet, set);
+        QByteArray bytes;
+        if (!DicomText::encode(value, set.c_str(), bytes)) {
+            dataset.convertToUTF8();
+            bytes = value.toUtf8();
+        }
+        dataset.putAndInsertString(tag, bytes.constData());
     };
+    if (dataset.tagExistsWithValue(DCM_SpecificCharacterSet) == OFFalse)
+        dataset.putAndInsertString(DCM_SpecificCharacterSet, "ISO_IR 192");
+    text(DCM_PatientName, options.patientName.isEmpty() ? QStringLiteral("ANONYMOUS") : options.patientName);
+    text(DCM_PatientID, options.patientId.isEmpty() ? QStringLiteral("ANON") : options.patientId);
+    text(DCM_AccessionNumber, options.accessionNumber);
+    text(DCM_PatientBirthDate, options.patientBirthDate);
+    if (!options.institutionName.isEmpty())
+        text(DCM_InstitutionName, options.institutionName);
+    // Viewers expect these to be there, even when empty.
+    dataset.insertEmptyElement(DCM_ReferringPhysicianName, OFFalse);
+    dataset.insertEmptyElement(DCM_StudyID, OFFalse);
+    if (!options.keepDates) {
+        dataset.insertEmptyElement(DCM_StudyDate, OFFalse);
+        dataset.insertEmptyElement(DCM_StudyTime, OFFalse);
+    }
+    dataset.putAndInsertString(DCM_PatientIdentityRemoved, "YES");
+    dataset.putAndInsertString(DCM_DeidentificationMethod, "Radiova");
+    dataset.putAndInsertString(DCM_LongitudinalTemporalInformationModified, options.keepDates ? "UNMODIFIED" : "REMOVED");
+
+    // The file header is written anew; it can name the sending computer.
+    file.getMetaInfo()->clear();
+    status = file.saveFile(OFFilename(destination.toUtf8().constData(), OFTrue), dataset.getOriginalXfer(), EET_ExplicitLength, EGL_recalcGL,
+                           EPD_noChange, 0, 0, EWM_createNewMeta);
+    if (status.good())
+        return {};
+    QFile::remove(destination);
+    return QStringLiteral("Could not write %1: %2").arg(destination, QString::fromLatin1(status.text()));
+}
+
+QString Anonymizer::anonymize(const StudyRecord &record, const Options &options, const QString &destDir, const ProgressCallback &progressCb)
+{
+    if (!QDir().mkpath(destDir))
+        return QStringLiteral("Could not create destination directory %1").arg(destDir);
 
     QStringList errors;
     int written = 0;
-    int done = 0;
-    const int total = record.filePaths.size();
-
-    for (const QString &path : record.filePaths) {
-        emit progress(done, total, path);
+    const int total = int(record.filePaths.size());
+    for (int i = 0; i < total; ++i) {
+        const QString &path = record.filePaths[i];
+        emit progress(i, total, path);
         if (progressCb)
-            progressCb(done, total, path);
-
-        gdcm::Reader reader;
-        reader.SetFileName(path.toUtf8().constData());
-        if (!reader.Read()) {
-            errors << QStringLiteral("GDCM could not read %1").arg(path);
-            ++done;
-            continue;
-        }
-
-        gdcm::Anonymizer anon;
-        anon.SetFile(reader.GetFile());
-        gdcm::File &file = anon.GetFile();
-        gdcm::DataSet &ds = file.GetDataSet();
-
-        // Replacement values.
-        anon.Replace(gdcm::Tag(0x0010, 0x0010), latin(name).constData());
-        anon.Replace(gdcm::Tag(0x0010, 0x0020), latin(id).constData());
-        anon.Replace(gdcm::Tag(0x0008, 0x0050), latin(options.accessionNumber).constData());
-        anon.Replace(gdcm::Tag(0x0010, 0x0030), latin(options.patientBirthDate).constData());
-        anon.Replace(gdcm::Tag(0x0008, 0x0080), latin(options.institutionName).constData());
-
-        // Emptied identifying tags.
-        for (const gdcm::Tag &tag : kClearedTags)
-            anon.Empty(tag);
-
-        // Dates & times.
-        if (!options.keepDates) {
-            for (const gdcm::Tag &tag : kDateTags)
-                anon.Empty(tag);
-        }
-
-        // Consistent UID remapping (dataset level).
-        if (!options.keepUIDs) {
-            for (const gdcm::Tag &tag : kUidTags) {
-                const QString uid = tagValue(ds, tag);
-                if (!uid.isEmpty())
-                    anon.Replace(tag, latin(remapUid(uid)).constData());
-            }
-            // File meta Media Storage SOP Instance UID must match (0008,0018).
-            const QString sopUid = tagValue(ds, gdcm::Tag(0x0008, 0x0018));
-            if (!sopUid.isEmpty()) {
-                gdcm::DataElement metaUid(gdcm::Tag(0x0002, 0x0003));
-                metaUid.SetVR(gdcm::VR::UI);
-                const QByteArray bytes = latin(sopUid);
-                metaUid.SetByteValue(bytes.constData(), static_cast<gdcm::VL>(bytes.size()));
-                file.GetHeader().Replace(metaUid);
-            }
-        }
-
-        if (options.removePrivateTags) {
-            anon.RemovePrivateTags();
-            anon.RemoveGroupLength();
-            anon.RemoveRetired();
-        }
-
-        const QString destPath = destDir + QLatin1Char('/') + QFileInfo(path).fileName();
-        gdcm::Writer writer;
-        writer.SetFileName(destPath.toUtf8().constData());
-        writer.SetFile(file);
-        if (!writer.Write()) {
-            errors << QStringLiteral("GDCM could not write %1").arg(destPath);
-            ++done;
-            continue;
-        }
-        ++written;
-        ++done;
+            progressCb(i, total, path);
+        // File names often hold the patient's name, so they are replaced too.
+        QString destination;
+        int number = i + 1;
+        do
+            destination = QStringLiteral("%1/IM-%2.dcm").arg(destDir).arg(number++, 5, 10, QLatin1Char('0'));
+        while (QFileInfo::exists(destination));
+        const QString error = anonymizeFile(path, options, destination);
+        if (error.isEmpty())
+            ++written;
+        else
+            errors << error;
     }
-
     emit progress(total, total, QString());
     if (progressCb)
         progressCb(total, total, QString());
 
+    if (errors.size() > 10)
+        errors = errors.mid(0, 10) << QStringLiteral("and %1 more").arg(total - written - 10);
     if (written == 0) {
         const QString error = QStringLiteral("No file could be anonymized.\n%1").arg(errors.join(QLatin1Char('\n')));
         emit failed(error);
@@ -194,8 +260,7 @@ QString Anonymizer::anonymize(const StudyRecord &record, const Options &options,
     emit finished(written);
     if (errors.isEmpty())
         return {};
-    return QStringLiteral("%1 of %2 files anonymized; some failed:\n%3")
-        .arg(written).arg(total).arg(errors.join(QLatin1Char('\n')));
+    return QStringLiteral("%1 of %2 files anonymized:\n%3").arg(written).arg(total).arg(errors.join(QLatin1Char('\n')));
 }
 
 QVector<Anonymizer::TagPreview> Anonymizer::previewTags(const StudyRecord &record, const Options &options)
@@ -203,33 +268,30 @@ QVector<Anonymizer::TagPreview> Anonymizer::previewTags(const StudyRecord &recor
     QVector<TagPreview> rows;
     if (record.filePaths.isEmpty())
         return rows;
-
     gdcm::Reader reader;
     reader.SetFileName(record.filePaths.first().toUtf8().constData());
     if (!reader.Read())
         return rows;
-    const gdcm::DataSet &ds = reader.GetFile().GetDataSet();
-
-    const QString name = options.patientName.isEmpty() ? QStringLiteral("ANONYMOUS") : options.patientName;
-    const QString id = options.patientId.isEmpty() ? QStringLiteral("ANON") : options.patientId;
-
-    auto add = [&rows, &ds](const char *label, const gdcm::Tag &tag, const QString &after) {
-        rows << TagPreview{ QString::fromLatin1(label), tagValue(ds, tag), after };
+    const gdcm::DataSet &dataset = reader.GetFile().GetDataSet();
+    const auto add = [&](const char *label, quint16 group, quint16 element, const QString &after) {
+        rows << TagPreview{QString::fromLatin1(label), DicomText::value(dataset, gdcm::Tag(group, element)), after};
     };
-
-    add("Patient Name (0010,0010)", gdcm::Tag(0x0010, 0x0010), name);
-    add("Patient ID (0010,0020)", gdcm::Tag(0x0010, 0x0020), id);
-    add("Accession Number (0008,0050)", gdcm::Tag(0x0008, 0x0050), options.accessionNumber);
-    add("Patient Birth Date (0010,0030)", gdcm::Tag(0x0010, 0x0030), options.patientBirthDate);
-    add("Institution Name (0008,0080)", gdcm::Tag(0x0008, 0x0080), options.institutionName);
-    add("Referring Physician (0008,0090)", gdcm::Tag(0x0008, 0x0090), QStringLiteral("(removed)"));
-    add("Study Date (0008,0020)", gdcm::Tag(0x0008, 0x0020),
-        options.keepDates ? QStringLiteral("(kept)") : QStringLiteral("(removed)"));
-    add("Study Instance UID (0020,000d)", gdcm::Tag(0x0020, 0x000d),
-        options.keepUIDs ? QStringLiteral("(kept)") : QStringLiteral("(new UID)"));
-    add("Series Instance UID (0020,000e)", gdcm::Tag(0x0020, 0x000e),
-        options.keepUIDs ? QStringLiteral("(kept)") : QStringLiteral("(new UID)"));
-    add("Private tags", gdcm::Tag(0xffff, 0xffff),
-        options.removePrivateTags ? QStringLiteral("(removed)") : QStringLiteral("(kept)"));
+    const QString removed = QStringLiteral("(removed)");
+    const QString date = options.keepDates ? QStringLiteral("(kept)") : removed;
+    const QString uid = options.keepUIDs ? QStringLiteral("(kept)") : QStringLiteral("(new UID)");
+    const QString check = QStringLiteral("(kept: check that it names nobody)");
+    add("Patient Name (0010,0010)", 0x0010, 0x0010, options.patientName.isEmpty() ? QStringLiteral("ANONYMOUS") : options.patientName);
+    add("Patient ID (0010,0020)", 0x0010, 0x0020, options.patientId.isEmpty() ? QStringLiteral("ANON") : options.patientId);
+    add("Accession Number (0008,0050)", 0x0008, 0x0050, options.accessionNumber);
+    add("Patient Birth Date (0010,0030)", 0x0010, 0x0030, options.patientBirthDate);
+    add("Institution Name (0008,0080)", 0x0008, 0x0080, options.institutionName);
+    add("Study Description (0008,1030)", 0x0008, 0x1030, check);
+    add("Series Description (0008,103e)", 0x0008, 0x103e, check);
+    add("Referring Physician (0008,0090)", 0x0008, 0x0090, removed);
+    add("Study Date (0008,0020)", 0x0008, 0x0020, date);
+    add("Study Instance UID (0020,000d)", 0x0020, 0x000d, uid);
+    add("Series Instance UID (0020,000e)", 0x0020, 0x000e, uid);
+    rows << TagPreview{QStringLiteral("Other names, comments and overlays"), QString(), removed};
+    rows << TagPreview{QStringLiteral("Private tags"), QString(), options.removePrivateTags ? removed : QStringLiteral("(kept)")};
     return rows;
 }

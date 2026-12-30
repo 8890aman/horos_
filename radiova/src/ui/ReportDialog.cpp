@@ -1,5 +1,7 @@
 #include "ReportDialog.h"
 
+#include "core/DicomText.h"
+
 #include <gdcmByteValue.h>
 #include <gdcmDataElement.h>
 #include <gdcmDataSet.h>
@@ -55,21 +57,7 @@ void setElement(gdcm::DataSet &ds, unsigned short group, unsigned short element,
     ds.Replace(de);
 }
 
-QString readTag(const gdcm::DataSet &ds, unsigned short group, unsigned short element)
-{
-    const gdcm::Tag tag(group, element);
-    if (!ds.FindDataElement(tag))
-        return {};
-    const gdcm::ByteValue *bv = ds.GetDataElement(tag).GetByteValue();
-    if (!bv || !bv->GetPointer() || bv->GetLength() == 0)
-        return {};
-    QByteArray bytes(bv->GetPointer(), static_cast<int>(bv->GetLength()));
-    while (bytes.endsWith('\0') || bytes.endsWith(' '))
-        bytes.chop(1);
-    return QString::fromLatin1(bytes).trimmed();
-}
-
-QByteArray latin(const QString &s) { return s.toLatin1(); }
+QByteArray utf8(const QString &s) { return s.toUtf8(); }
 
 QString templatesPath()
 {
@@ -350,8 +338,8 @@ QString ReportDialog::writeDicomPdf(const QByteArray &pdf, const QString &destPa
             src = &reader.GetFile().GetDataSet();
     }
     auto copyTag = [src](unsigned short g, unsigned short e, const QString &fallback) -> QByteArray {
-        const QString v = src ? readTag(*src, g, e) : QString();
-        return latin(v.isEmpty() ? fallback : v);
+        const QString v = src ? DicomText::value(*src, gdcm::Tag(g, e)) : QString();
+        return utf8(v.isEmpty() ? fallback : v);
     };
 
     gdcm::UIDGenerator uidGen;
@@ -361,31 +349,31 @@ QString ReportDialog::writeDicomPdf(const QByteArray &pdf, const QString &destPa
 
     gdcm::File file;
     gdcm::DataSet &ds = file.GetDataSet();
-    setElement(ds, 0x0008, 0x0005, gdcm::VR::CS, "ISO_IR 100");                 // Specific Character Set
+    setElement(ds, 0x0008, 0x0005, gdcm::VR::CS, "ISO_IR 192");                 // Specific Character Set
     setElement(ds, 0x0008, 0x0016, gdcm::VR::UI, "1.2.840.10008.5.1.4.1.1.104.1"); // SOP Class UID
     setElement(ds, 0x0008, 0x0018, gdcm::VR::UI, sopUid);                      // SOP Instance UID
-    setElement(ds, 0x0008, 0x0020, gdcm::VR::DA, copyTag(0x0008, 0x0020, latin(m_record.studyDate)));
+    setElement(ds, 0x0008, 0x0020, gdcm::VR::DA, copyTag(0x0008, 0x0020, utf8(m_record.studyDate)));
     setElement(ds, 0x0008, 0x0023, gdcm::VR::DA, now.left(8));                 // Content Date
     setElement(ds, 0x0008, 0x0030, gdcm::VR::TM, copyTag(0x0008, 0x0030, {}));
     setElement(ds, 0x0008, 0x0033, gdcm::VR::TM, now.mid(8));                  // Content Time
-    setElement(ds, 0x0008, 0x0050, gdcm::VR::SH, copyTag(0x0008, 0x0050, latin(m_record.accessionNumber)));
+    setElement(ds, 0x0008, 0x0050, gdcm::VR::SH, copyTag(0x0008, 0x0050, utf8(m_record.accessionNumber)));
     setElement(ds, 0x0008, 0x0060, gdcm::VR::CS, "DOC");                       // Modality
     setElement(ds, 0x0008, 0x0064, gdcm::VR::CS, "WSD");                       // Conversion Type
     setElement(ds, 0x0008, 0x0070, gdcm::VR::LO, "RADIOVA");                   // Manufacturer
-    setElement(ds, 0x0008, 0x0090, gdcm::VR::PN, copyTag(0x0008, 0x0090, latin(m_record.referringPhysician)));
-    setElement(ds, 0x0008, 0x1030, gdcm::VR::LO, copyTag(0x0008, 0x1030, latin(m_record.studyDescription)));
-    setElement(ds, 0x0008, 0x103e, gdcm::VR::LO, latin(m_titleEdit->text()));
-    setElement(ds, 0x0010, 0x0010, gdcm::VR::PN, copyTag(0x0010, 0x0010, latin(m_record.patientName)));
-    setElement(ds, 0x0010, 0x0020, gdcm::VR::LO, copyTag(0x0010, 0x0020, latin(m_record.patientId)));
-    setElement(ds, 0x0010, 0x0030, gdcm::VR::DA, copyTag(0x0010, 0x0030, latin(m_record.patientBirthDate)));
+    setElement(ds, 0x0008, 0x0090, gdcm::VR::PN, copyTag(0x0008, 0x0090, utf8(m_record.referringPhysician)));
+    setElement(ds, 0x0008, 0x1030, gdcm::VR::LO, copyTag(0x0008, 0x1030, utf8(m_record.studyDescription)));
+    setElement(ds, 0x0008, 0x103e, gdcm::VR::LO, utf8(m_titleEdit->text()));
+    setElement(ds, 0x0010, 0x0010, gdcm::VR::PN, copyTag(0x0010, 0x0010, utf8(m_record.patientName)));
+    setElement(ds, 0x0010, 0x0020, gdcm::VR::LO, copyTag(0x0010, 0x0020, utf8(m_record.patientId)));
+    setElement(ds, 0x0010, 0x0030, gdcm::VR::DA, copyTag(0x0010, 0x0030, utf8(m_record.patientBirthDate)));
     setElement(ds, 0x0010, 0x0040, gdcm::VR::CS, copyTag(0x0010, 0x0040, {}));
-    setElement(ds, 0x0020, 0x000d, gdcm::VR::UI, copyTag(0x0020, 0x000d, latin(m_record.studyInstanceUid)));
+    setElement(ds, 0x0020, 0x000d, gdcm::VR::UI, copyTag(0x0020, 0x000d, utf8(m_record.studyInstanceUid)));
     setElement(ds, 0x0020, 0x000e, gdcm::VR::UI, seriesUid);                   // new Series for reports
-    setElement(ds, 0x0020, 0x0010, gdcm::VR::SH, copyTag(0x0020, 0x0010, latin(m_record.studyId)));
+    setElement(ds, 0x0020, 0x0010, gdcm::VR::SH, copyTag(0x0020, 0x0010, utf8(m_record.studyId)));
     setElement(ds, 0x0020, 0x0011, gdcm::VR::IS, "990");                       // Series Number
     setElement(ds, 0x0020, 0x0013, gdcm::VR::IS, "1");                         // Instance Number
     setElement(ds, 0x0028, 0x0301, gdcm::VR::CS, "YES");                       // Burned In Annotation
-    setElement(ds, 0x0042, 0x0010, gdcm::VR::ST, latin(m_titleEdit->text()));  // Document Title
+    setElement(ds, 0x0042, 0x0010, gdcm::VR::ST, utf8(m_titleEdit->text()));  // Document Title
     setElement(ds, 0x0042, 0x0012, gdcm::VR::LO, "application/pdf");           // MIME type
 
     // Encapsulated Document (0042,0011) — OB bulk data.

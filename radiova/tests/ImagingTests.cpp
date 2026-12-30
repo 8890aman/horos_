@@ -290,6 +290,46 @@ private slots:
         QVERIFY(PhaseGroups::find(all.last(), all, &reason).isEmpty());
         QVERIFY(!reason.isEmpty());
     }
+
+    // A real GE breathing scan: ten series with the same time in every tag.
+    void phasesNamedInTheDescription_data()
+    {
+        QTest::addColumn<QStringList>("names");
+        QTest::addColumn<QStringList>("labels");
+        QTest::newRow("gated") << QStringList{"P4^S123^I0, Gated, 50.0%", "P4^S123^I0, Gated, 0.0%", "P4^S123^I0, Gated, 10.0%"} << QStringList{"0 %", "10 %", "50 %"};
+        QTest::newRow("heart") << QStringList{"Cardiac 75% RR", "Cardiac 40% RR"} << QStringList{"40 %", "75 %"};
+        QTest::newRow("reconstruction") << QStringList{"4D Chest ASIR 20%", "4D Chest ASIR 50%"} << QStringList();
+        QTest::newRow("no word for time") << QStringList{"Chest 20%", "Chest 50%"} << QStringList();
+        QTest::newRow("another scan") << QStringList{"S1, Gated, 0%", "S2, Gated, 10%"} << QStringList();
+        QTest::newRow("same phase twice") << QStringList{"Gated 10%", "Gated 10%"} << QStringList();
+    }
+    void phasesNamedInTheDescription()
+    {
+        QFETCH(QStringList, names);
+        QFETCH(QStringList, labels);
+        QTemporaryDir dir;
+        QStringList files;
+        for (int s = 0; s < names.size(); ++s) {
+            for (int i = 0; i < 3; ++i) {
+                TestImage image;
+                image.series += QString::number(s);
+                image.seriesNumber = s + 1;
+                image.instance = i + 1;
+                image.position[2] = i * 3.0;
+                image.extra = {{QStringLiteral("0008,103e"), names[s]}, {QStringLiteral("0008,0032"), QStringLiteral("133847")}};
+                files << dir.filePath(QStringLiteral("%1-%2.dcm").arg(s).arg(i));
+                image.write(files.last());
+            }
+        }
+        const auto all = DicomScanner::scanPaths(files);
+        QCOMPARE(all.size(), names.size());
+        QStringList found;
+        for (const TimePhase &phase : PhaseGroups::find(all.first(), all)) {
+            found << phase.label;
+            QCOMPARE(phase.files.size(), 3);
+        }
+        QCOMPARE(found, labels);
+    }
 };
 
 QTEST_GUILESS_MAIN(ImagingTests)

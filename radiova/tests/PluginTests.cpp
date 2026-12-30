@@ -102,7 +102,7 @@ private slots:
 
     void examplesWork()
     {
-        const QString folder = QStringLiteral(SOURCE_DIR "/resources/plugins/");
+        const QString folder = qEnvironmentVariable("RADIOVA_SOURCE", QStringLiteral(SOURCE_DIR)) + QStringLiteral("/resources/plugins/");
         PluginResult result = PluginHost::run(folder + QStringLiteral("volume-by-value.js"), input(),
                                               {{QStringLiteral("low"), 50.0}, {QStringLiteral("high"), 200.0}});
         QCOMPARE(result.error, QString());

@@ -2754,6 +2754,25 @@ void ViewerWindow::buildActions()
             QMessageBox::information(this, QStringLiteral("3D Preset"), QStringLiteral("Open 3D Volume Rendering and set it up first."));
         }
     });
+    QMenu *stereoMenu = threeDMenu->addMenu(QStringLiteral("Stereo"));
+    const std::pair<const char *, VolumeRenderWindow::Stereo> stereoModes[] = {
+        {"Off", VolumeRenderWindow::Stereo::Off},
+        {"Red/Cyan Glasses", VolumeRenderWindow::Stereo::RedCyan},
+        {"Red/Blue Glasses", VolumeRenderWindow::Stereo::RedBlue},
+        {"Side by Side", VolumeRenderWindow::Stereo::SideBySide}};
+    for (const auto &[name, mode] : stereoModes) {
+        stereoMenu->addAction(QString::fromLatin1(name), this, [this, mode = mode]() {
+            VolumeRenderWindow *volume = openVolumeRenderingWindow();
+            if (!volume && mode != VolumeRenderWindow::Stereo::Off) {
+                openVolumeRendering();
+                volume = openVolumeRenderingWindow();
+            }
+            if (volume) {
+                showReconstructionWindow(volume);
+                volume->setStereo(mode);
+            }
+        });
+    }
     threeDMenu->addAction(QStringLiteral("PET/CT Orthogonal Viewer"), this, &ViewerWindow::openPetCtOrthogonal);
     threeDMenu->addAction(QStringLiteral("Calcium Scoring"), this, &ViewerWindow::openCalciumScoring);
 

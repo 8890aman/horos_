@@ -133,6 +133,8 @@ private:
     void scanAndPopulate(const QStringList &paths);
     // scanAndPopulate for the Import commands, which may open the viewer.
     void importByUser(const QStringList &paths);
+    // Converts files that are not DICOM and returns what is left to scan.
+    QStringList convertForeignFiles(const QStringList &paths);
     void populateTable();
     void showPlannedFeature(const QString &name);
     StudyRecord *selectedRecord();

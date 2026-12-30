@@ -22,6 +22,7 @@ find_package(GDCM REQUIRED)
 include(${GDCM_USE_FILE})
 find_package(DCMTK REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 include_directories(${DCMTK_INCLUDE_DIRS})
 
 set(RADIOVA_SOURCES
@@ -32,8 +33,11 @@ set(RADIOVA_SOURCES
     src/core/PatientVolume.cpp
     src/core/PhaseGroups.cpp
     src/core/PluginHost.cpp
+    src/core/CalciumScore.cpp
+    src/core/FileConverter.cpp
     src/core/DicomDocument.cpp
     src/core/DicomTagEditor.cpp
+    src/core/DicomText.cpp
     src/core/Anonymizer.cpp
     src/core/BatchExporter.cpp
     src/core/DicomPrintJob.cpp
@@ -97,6 +101,7 @@ target_link_libraries(radiova_objects PUBLIC
     quickjs
     OpenSSL::SSL
     OpenSSL::Crypto
+    ZLIB::ZLIB
     Qt6::Widgets
     Qt6::Sql
     Qt6::OpenGL
@@ -145,9 +150,13 @@ target_link_libraries(radiova-screenshot-test PRIVATE radiova_objects)
 
 # Run with: ctest --test-dir build --output-on-failure
 find_package(Qt6 QUIET OPTIONAL_COMPONENTS Test)
-if(TARGET Qt6::Test AND NOT CMAKE_CROSSCOMPILING)
+option(RADIOVA_TESTS "Build the tests" ON)
+if(TARGET Qt6::Test AND RADIOVA_TESTS)
     enable_testing()
-    foreach(name ImagingTests NetworkTests PluginTests DocumentTests)
+    # Needs an Orthanc PACS: verify/pacs/run.sh
+    add_executable(pacs-check EXCLUDE_FROM_ALL verify/pacs/check.cpp)
+    target_link_libraries(pacs-check PRIVATE radiova_objects)
+    foreach(name ImagingTests CalciumTests ConversionTests StoreTests NetworkTests PluginTests DocumentTests)
         add_executable(${name} tests/${name}.cpp)
         target_link_libraries(${name} PRIVATE radiova_objects Qt6::Test)
         target_compile_definitions(${name} PRIVATE SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

@@ -1,5 +1,7 @@
 #include "DicomImageReader.h"
 
+#include "DicomText.h"
+
 #include <gdcmByteValue.h>
 #include <gdcmDataElement.h>
 #include <gdcmDataSet.h>
@@ -37,19 +39,7 @@ constexpr int sliceCacheCapacity = 64;
 
 QString readTag(const gdcm::DataSet &ds, unsigned short group, unsigned short element)
 {
-    const gdcm::Tag tag(group, element);
-    if (!ds.FindDataElement(tag))
-        return {};
-
-    const gdcm::DataElement &dataElement = ds.GetDataElement(tag);
-    const gdcm::ByteValue *byteValue = dataElement.GetByteValue();
-    if (!byteValue || !byteValue->GetPointer() || byteValue->GetLength() == 0)
-        return {};
-
-    QByteArray bytes(byteValue->GetPointer(), static_cast<int>(byteValue->GetLength()));
-    while (bytes.endsWith('\0') || bytes.endsWith(' '))
-        bytes.chop(1);
-    return QString::fromLatin1(bytes).trimmed();
+    return DicomText::value(ds, gdcm::Tag(group, element));
 }
 
 double firstNumericValue(const QString &value, double fallback)
@@ -1156,14 +1146,12 @@ QString DicomImageReader::tagValueAt(int index, unsigned short group, unsigned s
                 }
             }
             const gdcm::DataSet &ds = reader.GetFile().GetDataSet();
+            const QByteArray characterSet = DicomText::characterSet(ds);
             for (const gdcm::DataElement &element : ds.GetDES()) {
                 const gdcm::ByteValue *bv = element.GetByteValue();
                 if (!bv || !bv->GetPointer() || bv->GetLength() == 0 || bv->GetLength() > 256)
                     continue;
-                QByteArray bytes(bv->GetPointer(), static_cast<int>(bv->GetLength()));
-                while (bytes.endsWith('\0') || bytes.endsWith(' '))
-                    bytes.chop(1);
-                const QString value = QString::fromLatin1(bytes).trimmed();
+                const QString value = DicomText::decode(QByteArray(bv->GetPointer(), qsizetype(bv->GetLength())), characterSet);
                 bool printable = !value.isEmpty();
                 for (const QChar ch : value) {
                     if (ch.unicode() < 32 && ch != QLatin1Char('\t')) {

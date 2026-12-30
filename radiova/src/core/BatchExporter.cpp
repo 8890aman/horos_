@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTextStream>
 
 namespace
@@ -243,19 +244,29 @@ QString BatchExporter::exportDicomFiles(const StudyRecord &record, const QString
         return QStringLiteral("Could not create destination directory %1").arg(destDir);
 
     if (anonymize) {
-        Anonymizer anon(this);
-        return anon.anonymize(record, options, destDir, progressCb);
+        return m_anonymizer.anonymize(record, options, destDir, progressCb);
     }
 
     const int total = record.filePaths.size();
     int copied = 0;
+    QSet<QString> used;
     for (int i = 0; i < total; ++i) {
         const QString &src = record.filePaths.at(i);
         emit progress(i, total, src);
         if (progressCb)
             progressCb(i, total, src);
 
-        const QString destPath = destDir + QLatin1Char('/') + QFileInfo(src).fileName();
+        // Files from different folders can share a name; keep every one.
+        const QFileInfo info(src);
+        QString destPath = destDir + QLatin1Char('/') + info.fileName();
+        for (int copy = 2; used.contains(destPath.toLower()); ++copy)
+            destPath = QStringLiteral("%1/%2-%3%4").arg(destDir, info.completeBaseName()).arg(copy)
+                           .arg(info.suffix().isEmpty() ? QString() : QLatin1Char('.') + info.suffix());
+        used.insert(destPath.toLower());
+        if (QFileInfo(destPath) == info) { // exporting onto itself
+            ++copied;
+            continue;
+        }
         QFile::remove(destPath); // overwrite is expected for a pure export copy
         if (QFile::copy(src, destPath))
             ++copied;

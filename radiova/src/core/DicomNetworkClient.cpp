@@ -1,4 +1,5 @@
 #include "DicomNetworkClient.h"
+#include "DicomText.h"
 #include "net/DicomTls.h"
 
 #include "net/DicomFailure.h"
@@ -63,8 +64,8 @@ QString fromDataset(DcmDataset *dataset, const DcmTagKey &tag)
     if (dataset->findAndGetOFStringArray(tag, value).bad())
         return {};
     OFString charset;
-    dataset->findAndGetOFString(DCM_SpecificCharacterSet, charset);
-    const QString decoded = charset == "ISO_IR 100" ? QString::fromLatin1(value.c_str()) : QString::fromUtf8(value.c_str());
+    dataset->findAndGetOFStringArray(DCM_SpecificCharacterSet, charset);
+    const QString decoded = DicomText::decode(QByteArray(value.c_str(), qsizetype(value.length())), charset.c_str());
     return decoded.trimmed().replace(QLatin1Char('^'), QLatin1Char(' ')).simplified();
 }
 
@@ -187,10 +188,17 @@ bool DicomNetworkClient::findStudies(const DicomNode &node, const StudyQueryFilt
                                      QVector<RemoteStudy> &studies, QString *errorMessage)
 {
     studies.clear();
-    const auto put = [](DcmDataset &query, const DcmTagKey &tag, const QString &value) {
-        query.putAndInsertString(tag, value.trimmed().toUtf8().constData());
+    // The PACS must be told which letters these are. More of them know Latin-1.
+    const QString typed = filter.patientName + filter.patientId + filter.accessionNumber;
+    QByteArray set;
+    if (typed.toUtf8().size() != typed.size())
+        set = QString::fromLatin1(typed.toLatin1()) == typed ? "ISO_IR 100" : "ISO_IR 192";
+    const auto put = [&set](DcmDataset &query, const DcmTagKey &tag, const QString &value) {
+        query.putAndInsertString(tag, (set == "ISO_IR 100" ? value.trimmed().toLatin1() : value.trimmed().toUtf8()).constData());
     };
     DcmDataset query;
+    if (!set.isEmpty())
+        query.putAndInsertString(DCM_SpecificCharacterSet, set.constData());
     put(query, DCM_QueryRetrieveLevel, QStringLiteral("STUDY"));
     put(query, DCM_PatientName, filter.patientName);
     put(query, DCM_PatientID, filter.patientId);

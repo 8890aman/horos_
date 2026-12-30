@@ -14,6 +14,8 @@
 #include <dcmtk/dcmnet/dimse.h>
 #include <dcmtk/dcmnet/scp.h>
 
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QDateTime>
 #include <QDir>
 #include <QTemporaryDir>
@@ -517,8 +519,14 @@ public:
 
     QString error() const { return m_error; }
 
+    // Opening the port interrupts the network calls of every other thread on
+    // Linux: DCMTK calls setuid(), which signals them all. Let it finish before
+    // anything connects.
+    void waitUntilOpen() { m_open.tryAcquire(1, 5000); }
+
     void run() override
     {
+        const auto opened = qScopeGuard([this]() { m_open.release(); }); // also when it fails
         ListenerCallbacks cb;
         cb.onInstance = [this](const QString &f) { emit instanceReceived(f); };
         cb.onStudyDone = [this](const QString &d) { emit studyReceived(d); };
@@ -564,7 +572,10 @@ public:
                 .arg(m_settings.aeTitle, m_inboxDir),
             QStringLiteral("Receive"), QString(), QStringLiteral("In progress"));
 
-        cond = scp.listen(); // returns once the stop flag is set
+        cond = scp.openListenPort();
+        m_open.release();
+        if (cond.good())
+            cond = scp.acceptAssociations(); // returns once the stop flag is set
         if (cond.bad() && !m_stop->load()) {
             m_error = QStringLiteral("Storage SCP stopped: %1").arg(fromOF(cond));
             TransferLog::instance().error(m_error, QStringLiteral("Receive"),
@@ -585,6 +596,7 @@ private:
     DicomListener::Settings m_settings;
     QString m_inboxDir;
     std::atomic_bool *m_stop;
+    QSemaphore m_open;
     QString m_error;
 };
 
@@ -747,6 +759,9 @@ bool DicomListener::start(const Settings &settings, QString *errorMessage)
     m_thread->start();
     if (m_secureThread)
         m_secureThread->start();
+    m_thread->waitUntilOpen();
+    if (m_secureThread)
+        m_secureThread->waitUntilOpen();
     return true;
 }
 

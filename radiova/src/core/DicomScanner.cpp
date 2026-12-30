@@ -1,5 +1,7 @@
 #include "DicomScanner.h"
 
+#include "DicomText.h"
+
 #include <gdcmAttribute.h>
 #include <gdcmByteValue.h>
 #include <gdcmDataElement.h>
@@ -20,20 +22,7 @@
 
 QString DicomScanner::readTag(const gdcm::DataSet &ds, unsigned short group, unsigned short element)
 {
-    const gdcm::Tag tag(group, element);
-    if (!ds.FindDataElement(tag))
-        return {};
-
-    const gdcm::DataElement &dataElement = ds.GetDataElement(tag);
-    const gdcm::ByteValue *byteValue = dataElement.GetByteValue();
-    if (!byteValue || !byteValue->GetPointer() || byteValue->GetLength() == 0)
-        return {};
-
-    QByteArray bytes(byteValue->GetPointer(), static_cast<int>(byteValue->GetLength()));
-    while (bytes.endsWith('\0') || bytes.endsWith(' '))
-        bytes.chop(1);
-
-    return QString::fromLatin1(bytes).trimmed();
+    return DicomText::value(ds, gdcm::Tag(group, element));
 }
 
 bool DicomScanner::readMetadata(const QString &path, StudyRecord &record, QString *instanceNumber)

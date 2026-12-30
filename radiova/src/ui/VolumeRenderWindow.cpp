@@ -484,10 +484,6 @@ VolumeRenderWindow::VolumeRenderWindow(const StudyRecord &record,QWidget *parent
         updateTransferFunctions();
     });
     tb->addWidget(Horos3DChrome::labeledItem(tb, shadeView, QStringLiteral("Shading")));
-    auto *stereo = Horos3DChrome::popup(tb, {QStringLiteral("Off"), QStringLiteral("Red/Blue"), QStringLiteral("Anaglyph")});
-    stereo->setFixedWidth(72);
-    QWidget *stereoItem = Horos3DChrome::labeledItem(tb, stereo, QStringLiteral("Stereo"));
-    tb->addWidget(stereoItem)->setVisible(false);
     m_projectionCombo = Horos3DChrome::popup(tb, {QStringLiteral("Perspective"), QStringLiteral("Parallel"), QStringLiteral("Endoscopy")});
     m_projectionCombo->setCurrentIndex(1); // Horos Standard.plist projection 1 is parallel.
     m_projectionCombo->hide();
@@ -839,6 +835,22 @@ void VolumeRenderWindow::refreshPresetList()
     const int index = m_presetCombo->findText(current);
     if (index >= 0)
         m_presetCombo->setCurrentIndex(index);
+}
+
+// Horos keeps stereo out of its standard 3D toolbar; it is in the 3D menu.
+void VolumeRenderWindow::setStereo(Stereo mode)
+{
+    if (!m_vtkWidget || !m_vtkWidget->renderWindow())
+        return;
+    vtkRenderWindow *window = m_vtkWidget->renderWindow();
+    if (mode == Stereo::RedCyan)
+        window->SetStereoTypeToAnaglyph();
+    else if (mode == Stereo::RedBlue)
+        window->SetStereoTypeToRedBlue();
+    else if (mode == Stereo::SideBySide)
+        window->SetStereoTypeToSplitViewportHorizontal();
+    window->SetStereoRender(mode != Stereo::Off);
+    window->Render();
 }
 
 void VolumeRenderWindow::savePreset()

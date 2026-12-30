@@ -27,7 +27,7 @@ public:
     QString exportImages(const StudyRecord &record, ImageFormat format, const QString &destDir,
                          const ProgressCallback &progress = {});
 
-    // Copies the record's DICOM files into destDir (same basenames).
+    // Copies the record's DICOM files into destDir, keeping their names.
     // With anonymize=true the copies are anonymized via Anonymizer instead.
     QString exportDicomFiles(const StudyRecord &record, const QString &destDir,
                              bool anonymize = false, const Anonymizer::Options &options = Anonymizer::Options(),
@@ -41,6 +41,9 @@ public:
     static QString exportCsv(const QVector<StudyRecord> &records, const QString &destPath);
 
     static QString extensionFor(ImageFormat format);
+
+private:
+    Anonymizer m_anonymizer; // one for all series, so that a study stays one study
 
 signals:
     void progress(int done, int total, const QString &path);

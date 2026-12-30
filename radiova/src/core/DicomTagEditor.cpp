@@ -1,8 +1,7 @@
 #include "DicomTagEditor.h"
 
-#include <gdcmAttribute.h>
-#include <gdcmByteValue.h>
-#include <gdcmDataElement.h>
+#include "DicomText.h"
+
 #include <gdcmDataSet.h>
 #include <gdcmFile.h>
 #include <gdcmReader.h>
@@ -33,79 +32,7 @@ gdcm::Tag tagForField(DicomTagEditor::Field field)
 
 QString currentTagValue(const gdcm::DataSet &ds, DicomTagEditor::Field field)
 {
-    const gdcm::Tag tag = tagForField(field);
-    if (!ds.FindDataElement(tag))
-        return {};
-
-    const gdcm::DataElement &dataElement = ds.GetDataElement(tag);
-    const gdcm::ByteValue *byteValue = dataElement.GetByteValue();
-    if (!byteValue || !byteValue->GetPointer() || byteValue->GetLength() == 0)
-        return {};
-
-    QByteArray bytes(byteValue->GetPointer(), static_cast<int>(byteValue->GetLength()));
-    while (bytes.endsWith('\0') || bytes.endsWith(' '))
-        bytes.chop(1);
-    return QString::fromLatin1(bytes).trimmed();
-}
-
-void insertTagValue(gdcm::DataSet &ds, DicomTagEditor::Field field, const QByteArray &value)
-{
-    switch (field) {
-    case DicomTagEditor::Field::ReferringPhysician: {
-        gdcm::Attribute<0x0008, 0x0090> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::PerformingPhysician: {
-        gdcm::Attribute<0x0008, 0x1050> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::PhysiciansOfRecord: {
-        gdcm::Attribute<0x0008, 0x1048> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::ReadingPhysician: {
-        gdcm::Attribute<0x0008, 0x1060> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::OperatorsName: {
-        gdcm::Attribute<0x0008, 0x1070> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::InstitutionName: {
-        gdcm::Attribute<0x0008, 0x0080> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::AccessionNumber: {
-        gdcm::Attribute<0x0008, 0x0050> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::StudyDescription: {
-        gdcm::Attribute<0x0008, 0x1030> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    case DicomTagEditor::Field::RequestingPhysician: {
-        gdcm::Attribute<0x0032, 0x1032> attribute;
-        attribute.SetValue(value.constData());
-        ds.Replace(attribute.GetAsDataElement()); // Replace (not Insert): overwrites an existing tag value
-        break;
-    }
-    }
+    return DicomText::value(ds, tagForField(field));
 }
 
 } // namespace
@@ -154,7 +81,10 @@ bool DicomTagEditor::writeTagValue(const QString &path, Field field, const QStri
 
     gdcm::File &file = reader.GetFile();
     gdcm::DataSet &ds = file.GetDataSet();
-    insertTagValue(ds, field, value.toUtf8());
+    if (!DicomText::put(ds, tagForField(field), value)) {
+        if (error) *error = QStringLiteral("%1 cannot hold these letters: it uses the character set %2").arg(path, QString::fromLatin1(DicomText::characterSet(ds)));
+        return false;
+    }
 
     gdcm::Writer writer;
     writer.SetFileName(path.toUtf8().constData());
@@ -216,16 +146,10 @@ DicomTagEditor::TagEditResult DicomTagEditor::findReplaceInFiles(const QStringLi
             continue;
         }
 
-        gdcm::File &file = reader.GetFile();
-        gdcm::DataSet &ds = file.GetDataSet();
-        insertTagValue(ds, field, replaced.toUtf8());
-
-        gdcm::Writer writer;
-        writer.SetFileName(path.toUtf8().constData());
-        writer.SetFile(file);
-        if (!writer.Write()) {
+        QString error;
+        if (!writeTagValue(path, field, replaced, &error)) {
             ++result.filesFailed;
-            result.errors << QStringLiteral("GDCM could not write %1").arg(path);
+            result.errors << error;
             continue;
         }
         ++result.filesOk;

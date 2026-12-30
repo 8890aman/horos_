@@ -1,4 +1,5 @@
 #include "HorosExtras.h"
+#include "../core/CalciumScore.h"
 
 #include "../core/DatabaseStore.h"
 #include "../core/PatientVolume.h"
@@ -23,6 +24,10 @@
 #include <dcmtk/dcmdata/dctk.h>
 #include <dcmtk/dcmdata/dcuid.h>
 #include <dcmtk/dcmdata/dcdeftag.h>
+#include <QButtonGroup>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QRadioButton>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
@@ -94,6 +99,7 @@ class SliceCanvas : public QWidget
 {
 public:
     std::function<void(const QPointF &)> windowDragged;
+    std::function<void(const QPoint &)> clicked; // image pixel
     explicit SliceCanvas(QWidget *parent = nullptr) : QWidget(parent) { setMinimumSize(220, 220); }
     void setImages(const QImage &base, const QImage &overlay = {}, double opacity = 0.0)
     {
@@ -103,12 +109,22 @@ public:
         update();
     }
 protected:
-    void mousePressEvent(QMouseEvent *event) override { m_last = event->position(); }
+    void mousePressEvent(QMouseEvent *event) override { m_last = m_pressed = event->position(); }
     void mouseMoveEvent(QMouseEvent *event) override
     {
         if (windowDragged)
             windowDragged(event->position() - m_last);
         m_last = event->position();
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (!clicked || m_base.isNull() || event->button() != Qt::LeftButton || (event->position() - m_pressed).manhattanLength() > 4)
+            return;
+        const QSize fitted = m_base.size().scaled(size(), Qt::KeepAspectRatio);
+        const QPointF at = event->position() - QPointF((width() - fitted.width()) / 2, (height() - fitted.height()) / 2);
+        const QPoint pixel(int(std::floor(at.x() * m_base.width() / fitted.width())), int(std::floor(at.y() * m_base.height() / fitted.height())));
+        if (m_base.rect().contains(pixel))
+            clicked(pixel);
     }
     void paintEvent(QPaintEvent *) override
     {
@@ -129,6 +145,7 @@ private:
     QImage m_overlay;
     double m_opacity = 0.0;
     QPointF m_last;
+    QPointF m_pressed;
 };
 
 // One plane with a crosshair; clicking or dragging reports the image point,
@@ -439,82 +456,142 @@ CalciumScoringWindow::CalciumScoringWindow(const StudyRecord &record, QWidget *p
     : QMainWindow(parent)
 {
     setWindowTitle(QStringLiteral("Calcium Scoring: %1").arg(record.displaySeries()));
-    resize(860, 620);
+    resize(980, 680);
     auto *central = new QWidget(this);
     auto *layout = new QHBoxLayout(central);
+    auto *left = new QVBoxLayout;
     auto *canvas = new SliceCanvas(central);
+    auto *sliceLabel = new QLabel(central);
+    auto *slider = new QSlider(Qt::Horizontal, central);
+    left->addWidget(canvas, 1);
+    left->addWidget(sliceLabel);
+    left->addWidget(slider);
     auto *side = new QWidget(central);
+    side->setFixedWidth(400);
     auto *sideLayout = new QVBoxLayout(side);
-    auto *slider = new QSlider(Qt::Horizontal, side);
-    auto *table = new QTableWidget(0, 4, side);
-    table->setHorizontalHeaderLabels({QStringLiteral("Slice"), QStringLiteral("Area mm²"), QStringLiteral("Score"), QStringLiteral("Max HU")});
-    table->horizontalHeader()->setStretchLastSection(true);
-    auto *total = new QLabel(side);
-    sideLayout->addWidget(slider);
-    sideLayout->addWidget(table, 1);
-    sideLayout->addWidget(total);
-    layout->addWidget(canvas, 1);
+    layout->addLayout(left, 1);
     layout->addWidget(side);
     setCentralWidget(central);
 
+    const auto label = [side, sideLayout](const QString &text) {
+        auto *one = new QLabel(text, side);
+        one->setWordWrap(true);
+        sideLayout->addWidget(one);
+        return one;
+    };
+    label(QStringLiteral("Choose the artery, then click each plaque in it. Click a plaque again to remove it. "
+                         "Everything above 130 HU is tinted, but only what you click counts."));
+    static const QColor colours[] = {QColor(255, 214, 10), QColor(255, 69, 58), QColor(48, 209, 88), QColor(10, 132, 255)};
+    auto *arteries = new QButtonGroup(side);
+    for (int i = 0; i < CalciumScore::ArteryCount; ++i) {
+        auto *button = new QRadioButton(CalciumScore::arteryName(i), side);
+        QPixmap swatch(12, 12);
+        swatch.fill(colours[i]);
+        button->setIcon(QIcon(swatch));
+        button->setChecked(i == 0);
+        arteries->addButton(button, i);
+        sideLayout->addWidget(button);
+    }
+    auto *table = new QTableWidget(CalciumScore::ArteryCount + 1, 3, side);
+    table->setHorizontalHeaderLabels({QStringLiteral("Plaques"), QStringLiteral("Agatston"), QStringLiteral("mm³")});
+    QStringList rows;
+    for (int i = 0; i < CalciumScore::ArteryCount; ++i)
+        rows << CalciumScore::arteryName(i);
+    table->setVerticalHeaderLabels(rows << QStringLiteral("Total"));
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionMode(QAbstractItemView::NoSelection);
+    table->setFixedHeight(table->verticalHeader()->length() + table->horizontalHeader()->sizeHint().height() + 6);
+    sideLayout->addWidget(table);
+    auto *total = label({});
+    auto *note = label({});
+    auto *warning = label({});
+    sideLayout->addStretch(1);
+    auto *buttons = new QHBoxLayout;
+    auto *clear = new QPushButton(QStringLiteral("Clear"), side);
+    auto *copy = new QPushButton(QStringLiteral("Copy Result"), side);
+    buttons->addWidget(clear);
+    buttons->addWidget(copy);
+    sideLayout->addLayout(buttons);
+
     DicomImageReader reader;
     reader.loadSeries(record.filePaths);
-    const auto volume = reader.buildVolume(record.rowSpacing, record.columnSpacing);
-    const double pixelArea = std::max(0.01, record.rowSpacing * record.columnSpacing);
-    double agatston = 0.0;
-    if (volume.valid()) {
-        slider->setRange(0, volume.depth - 1);
-        QVector<char> seen(volume.width * volume.height);
-        QVector<int> stack;
-        for (int z = 0; z < volume.depth; ++z) {
-            const size_t plane = size_t(z) * volume.width * volume.height;
-            seen.fill(0);
-            for (int seed = 0; seed < volume.width * volume.height; ++seed) {
-                if (seen[seed] || volume.voxels[plane + size_t(seed)] < 130)
-                    continue;
-                stack.clear();
-                stack << seed;
-                seen[seed] = 1;
-                int areaPx = 0;
-                int maxHu = -1024;
-                while (!stack.isEmpty()) {
-                    const int index = stack.takeLast();
-                    const int hu = volume.voxels[plane + size_t(index)];
-                    ++areaPx;
-                    maxHu = std::max(maxHu, hu);
-                    const int x = index % volume.width;
-                    const int y = index / volume.width;
-                    const int next[4] = {index - 1, index + 1, index - volume.width, index + volume.width};
-                    const bool ok[4] = {x > 0, x + 1 < volume.width, y > 0, y + 1 < volume.height};
-                    for (int n = 0; n < 4; ++n) {
-                        if (!ok[n] || seen[next[n]] || volume.voxels[plane + size_t(next[n])] < 130)
-                            continue;
-                        seen[next[n]] = 1;
-                        stack << next[n];
-                    }
-                }
-                const double area = areaPx * pixelArea;
-                if (area < 1.0)
-                    continue;
-                const int factor = maxHu >= 400 ? 4 : maxHu >= 300 ? 3 : maxHu >= 200 ? 2 : 1;
-                const double score = area * factor;
-                agatston += score;
-                const int row = table->rowCount();
-                table->insertRow(row);
-                table->setItem(row, 0, new QTableWidgetItem(QString::number(z + 1)));
-                table->setItem(row, 1, new QTableWidgetItem(QString::number(area, 'f', 1)));
-                table->setItem(row, 2, new QTableWidgetItem(QString::number(score, 'f', 1)));
-                table->setItem(row, 3, new QTableWidgetItem(QString::number(maxHu)));
+    const auto score = std::make_shared<CalciumScore>(reader.buildVolume(record.rowSpacing, record.columnSpacing));
+    if (!score->volume().valid()) {
+        note->setText(QStringLiteral("Calcium scoring needs a CT series with at least two slices."));
+        side->setEnabled(false);
+        note->setEnabled(true);
+        return;
+    }
+    const DicomImageReader::VolumeData &volume = score->volume();
+    const QStringList warnings = CalciumScore::warnings(reader, volume.spacingZ);
+    warning->setText(warnings.join(QLatin1Char('\n')));
+    slider->setRange(0, volume.depth - 1);
+    slider->setValue(volume.depth / 2);
+
+    const auto window = std::make_shared<WindowLevel>(WindowLevel{50.0, 500.0});
+    const auto show = [=]() {
+        const DicomImageReader::VolumeData &data = score->volume();
+        const int z = slider->value();
+        QImage tint(data.width, data.height, QImage::Format_ARGB32);
+        tint.fill(Qt::transparent);
+        const int16_t *values = data.voxels.data() + size_t(z) * data.width * data.height;
+        for (int y = 0; y < data.height; ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(tint.scanLine(y));
+            for (int x = 0; x < data.width; ++x) {
+                if (values[size_t(y) * data.width + x] >= CalciumScore::kThreshold)
+                    line[x] = qRgba(255, 120, 200, 90);
             }
         }
-        auto show = [canvas, volume](int z) {
-            canvas->setImages(windowVolumeSlice(volume, 0, z, 300, 1500));
-        };
-        show(volume.depth / 2);
-        slider->setValue(volume.depth / 2);
-        connect(slider, &QSlider::valueChanged, this, show);
-    }
-    total->setText(QStringLiteral("Agatston score: %1").arg(agatston, 0, 'f', 1));
+        for (const CalciumScore::Plaque &plaque : score->plaques()) {
+            for (const CalciumScore::Region &region : plaque.regions) {
+                if (region.slice != z)
+                    continue;
+                for (const int pixel : region.pixels)
+                    tint.setPixel(pixel % data.width, pixel / data.width, colours[plaque.artery].rgba());
+            }
+        }
+        canvas->setImages(windowVolumeSlice(data, 0, z, window->center, window->width), tint, 1.0);
+        sliceLabel->setText(QStringLiteral("Slice %1 of %2").arg(z + 1).arg(data.depth));
+        for (int i = 0; i <= CalciumScore::ArteryCount; ++i) {
+            const CalciumScore::Totals sum = score->totals(i < CalciumScore::ArteryCount ? i : -1);
+            table->setItem(i, 0, new QTableWidgetItem(QString::number(sum.plaques)));
+            table->setItem(i, 1, new QTableWidgetItem(QString::number(sum.agatston, 'f', 1)));
+            table->setItem(i, 2, new QTableWidgetItem(QString::number(sum.volume, 'f', 1)));
+        }
+        const CalciumScore::Totals all = score->totals();
+        total->setText(all.plaques ? QStringLiteral("<b>Agatston score %1</b> (%2)").arg(all.agatston, 0, 'f', 1).arg(CalciumScore::category(all.agatston))
+                                   : QStringLiteral("No plaques marked yet."));
+    };
+    show();
+    connect(slider, &QSlider::valueChanged, this, show);
+    canvas->windowDragged = [window, show](const QPointF &by) {
+        window->drag(by);
+        show();
+    };
+    canvas->clicked = [=](const QPoint &at) {
+        QString text;
+        score->toggle(slider->value(), at.x(), at.y(), arteries->checkedId(), &text);
+        note->setText(text);
+        show();
+    };
+    connect(clear, &QPushButton::clicked, this, [=]() {
+        score->clear();
+        note->clear();
+        show();
+    });
+    const QString heading = QStringLiteral("%1, %2, %3").arg(record.displayPatient(), record.displayDate(), record.displaySeries());
+    connect(copy, &QPushButton::clicked, this, [=]() {
+        QStringList lines{heading};
+        for (int i = 0; i < CalciumScore::ArteryCount; ++i) {
+            const CalciumScore::Totals sum = score->totals(i);
+            lines << QStringLiteral("%1: %2 plaques, Agatston %3, volume %4 mm³").arg(CalciumScore::arteryName(i)).arg(sum.plaques).arg(sum.agatston, 0, 'f', 1).arg(sum.volume, 0, 'f', 1);
+        }
+        const CalciumScore::Totals all = score->totals();
+        lines << QStringLiteral("Total: Agatston %1 (%2), volume %3 mm³").arg(all.agatston, 0, 'f', 1).arg(CalciumScore::category(all.agatston)).arg(all.volume, 0, 'f', 1);
+        QGuiApplication::clipboard()->setText((lines + warnings).join(QLatin1Char('\n')));
+        note->setText(QStringLiteral("Result copied."));
+    });
 }
 
 PetCtOrthogonalWindow::PetCtOrthogonalWindow(const StudyRecord &ct, const StudyRecord &pet, QWidget *parent)

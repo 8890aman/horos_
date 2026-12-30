@@ -50,6 +50,8 @@ public:
     bool loadScissorEditing();
     // 3D Viewer menu: named presets of the current rendering state.
     void savePreset();
+    enum class Stereo { Off, RedCyan, RedBlue, SideBySide };
+    void setStereo(Stereo mode);
     void savePresetAs(const QString &name);
     void selectPreset();
 protected:

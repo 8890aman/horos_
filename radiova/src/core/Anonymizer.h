@@ -2,6 +2,7 @@
 
 #include "StudyRecord.h"
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QVector>
@@ -9,9 +10,8 @@
 #include <functional>
 
 // Creates anonymized copies of a record's DICOM files inside a destination
-// directory. Originals are never modified. Uses gdcm::Anonymizer for tag
-// removal/replacement plus a per-run consistent UID remapping table so all
-// files of a study keep referencing the same (new) UIDs.
+// directory. Originals are never modified. One Anonymizer gives a UID the same
+// new value every time, so the series of a study stay together.
 class Anonymizer : public QObject
 {
     Q_OBJECT
@@ -35,8 +35,8 @@ public:
 
     explicit Anonymizer(QObject *parent = nullptr);
 
-    // Anonymizes every file of record.filePaths into destDir keeping each
-    // file's basename. Returns an empty string on success, else an error.
+    // Anonymizes every file of record.filePaths into destDir under new file
+    // names. Returns an empty string on success, else what was left out.
     QString anonymize(const StudyRecord &record, const Options &options, const QString &destDir,
                       const ProgressCallback &progress = {});
 
@@ -47,4 +47,10 @@ signals:
     void progress(int done, int total, const QString &path);
     void finished(int fileCount);
     void failed(const QString &error);
+
+private:
+    QString replacementUid(const QString &uid);
+    QString anonymizeFile(const QString &path, const Options &options, const QString &destination);
+
+    QHash<QString, QString> m_uids;
 };

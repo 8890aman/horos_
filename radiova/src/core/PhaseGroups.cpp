@@ -25,6 +25,7 @@ struct Slice
     double temporal = kNone, percent = kNone, trigger = kNone, reference = kNone;
     double acquired = kNone, content = kNone, acquisition = kNone;
     double echo = kNone, bValue = kNone;
+    double described = kNone; // percent of a breath or heartbeat in the series name
     QString kernel, frameOfReference;
     int rows = 0, columns = 0;
 };
@@ -38,6 +39,7 @@ const TimeKey kTimeKeys[] = {
     {&Slice::trigger, "%1 ms"},         {&Slice::reference, "%1 ms"},
     {&Slice::acquired, nullptr},        {&Slice::content, nullptr},
     {&Slice::acquisition, "Acquisition %1"},
+    {&Slice::described, "%1 %"}, // last: a name is typed, not measured
 };
 
 double timeOfDay(const QString &text)
@@ -195,6 +197,22 @@ QString withoutNumbers(QString name)
     return name.remove(numbers).simplified().toLower();
 }
 
+// Gated CT often names the phase only in the series description, such as
+// "Gated, 40.0%". Percentages of a reconstruction setting are not times.
+double describedPercent(const QString &description, QString *rest)
+{
+    static const QRegularExpression percent(QStringLiteral("(\\d+(?:\\.\\d+)?)\\s*%"));
+    static const QRegularExpression gated(QStringLiteral("gated|gating|phase|4d|resp|breath|cardiac|\\brr\\b|r-r"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression setting(QStringLiteral("asir|safire|admire|dlir|idose|aidr|iterat|blend|\\bir\\b"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = percent.match(description);
+    if (!match.hasMatch() || percent.match(description, match.capturedEnd()).hasMatch()
+        || !description.contains(gated) || description.contains(setting))
+        return kNone;
+    const double value = match.captured(1).toDouble();
+    *rest = description.left(match.capturedStart()) + description.mid(match.capturedEnd());
+    return value <= 100.0 ? value : kNone;
+}
+
 QVector<TimePhase> acrossSeries(const StudyRecord &record, const QVector<Slice> &own,
                                 const QVector<StudyRecord> &related, QString *reason)
 {
@@ -221,6 +239,15 @@ QVector<TimePhase> acrossSeries(const StudyRecord &record, const QVector<Slice> 
     }
     if (members.size() < 2)
         return fail(reason, QStringLiteral("This series has one time point, and no other series of the study repeats its slices at another time."));
+
+    QString name;
+    describedPercent(record.seriesDescription, &name);
+    for (Member &member : members) {
+        QString rest;
+        const double percent = describedPercent(member.series.seriesDescription, &rest);
+        if (rest == name)
+            member.slices.first().described = percent;
+    }
 
     for (const TimeKey &time : kTimeKeys) {
         QVector<Slice> firsts;

@@ -1,0 +1,50 @@
+# Installs and tests a Radiova setup on a real Windows PC. The setup is
+# cross-built on Linux and waits in a draft release, which is not public.
+name: Windows Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Tag of the draft release with the setup and tests.zip"
+        default: "check"
+      other:
+        description: "Also start this viewer's setup (repository@tag)"
+        default: ""
+
+permissions:
+  contents: write # needed to read a draft release
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RADIOVA_SOURCE: ${{ github.workspace }}/radiova
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the setup, a public scan and Mesa
+        shell: bash
+        run: |
+          gh release download "${{ inputs.release }}" -R "${{ github.repository }}" -D setup
+          7z x -otests setup/tests.zip > /dev/null
+          # TCIA 4D-Lung, CC BY 3.0, https://doi.org/10.7937/K9/TCIA.2016.ELN8YGLE
+          curl -sSf --retry 3 -o scan.zip "https://services.cancerimagingarchive.net/nbia-api/services/v1/getImage?SeriesInstanceUID=1.3.6.1.4.1.14519.5.2.1.6834.5010.291259223004372559009339394920" && 7z x -oscan scan.zip > /dev/null
+          gh release download -R pal1000/mesa-dist-win -p 'mesa3d-*-release-msvc.7z' -D mesa
+          7z e -omesa/x64 mesa/*.7z 'x64/opengl32.dll' 'x64/libgallium_wgl.dll' > /dev/null
+          if [ -n "${{ inputs.other }}" ]; then
+            other="${{ inputs.other }}"
+            gh release download "${other#*@}" -R "${other%@*}" -p '*x64.exe' -D other
+          fi
+      - name: Install, test, open a scan, uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-Item setup/*.exe).FullName
+          $other = (Get-Item other/*.exe -ErrorAction SilentlyContinue).FullName
+          radiova/packaging/windows/check-on-windows.ps1 -Setup $setup -Tests tests -Scan (Resolve-Path scan) -Mesa mesa/x64 -Other $other
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-check
+          path: out
