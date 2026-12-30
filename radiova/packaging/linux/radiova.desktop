@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Radiova
+GenericName=DICOM Viewer
+Comment=DICOM workstation for viewing, querying, and sending studies
+Exec=radiova %F
+Icon=radiova
+Terminal=false
+Categories=MedicalSoftware;Science;
+MimeType=application/dicom;
+Keywords=DICOM;PACS;viewer;
+StartupNotify=true
+StartupWMClass=radiova

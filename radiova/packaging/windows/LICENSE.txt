@@ -1,0 +1,26 @@
+RADIOVA — SOFTWARE NOTICE
+=========================
+
+Radiova is a cross-platform DICOM viewer prototype inspired by the Horos
+workstation workflow.
+
+IMPORTANT — RESEARCH SOFTWARE ONLY
+----------------------------------
+Radiova is provided for research, education and evaluation purposes only.
+It is NOT certified, validated, cleared or approved for clinical or
+diagnostic use of any kind. Do not use it to make medical decisions.
+
+THIRD-PARTY COMPONENTS
+----------------------
+Radiova includes or is derived from components with their own licenses:
+
+  * Qt 6                         — GNU LGPL v3 / commercial (The Qt Company)
+  * VTK 9                        — BSD 3-Clause (Kitware)
+  * GDCM                         — BSD-style (Grassroots DICOM)
+  * Toolbar artwork derived from — Horos (GNU LGPL v3)
+    Horos resources
+  * SQLite                       — Public Domain
+
+By installing this software you accept the licenses of the bundled
+components. Source-code obligations for LGPL components apply to
+redistributions.
