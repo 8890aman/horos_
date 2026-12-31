@@ -33,8 +33,8 @@ install -m 644 "$ROOT/resources/radiova-icon.png" \
 install -m 644 "$ROOT/../LICENSE" "$PKG/usr/share/doc/radiova/copyright"
 install -m 644 "$ROOT/third_party/quickjs/LICENSE" "$PKG/usr/share/doc/radiova/quickjs-license"
 
-# Shared libraries come from the binary. Qt plugins and the SQLite driver are
-# loaded at runtime, so they are named here as well.
+# Shared libraries come from the binary. The SQLite driver and the TIFF and WebP
+# plugins are loaded at runtime, so they are named here as well.
 install -d "$STAGE/debian"
 printf 'Source: radiova\n\nPackage: radiova\nArchitecture: any\nDepends: ${shlibs:Depends}\n' > "$STAGE/debian/control"
 SHLIBS=$(cd "$STAGE" && dpkg-shlibdeps -O -e "$PKG/usr/bin/radiova" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
@@ -42,7 +42,7 @@ if [ -z "$SHLIBS" ]; then
     echo "Could not resolve shared-library dependencies." >&2
     exit 1
 fi
-DEPENDS="$SHLIBS, libqt6sql6-sqlite, qt6-wayland, libgl1, libegl1"
+DEPENDS="$SHLIBS, libqt6sql6-sqlite, qt6-image-formats-plugins, qt6-wayland, libgl1, libegl1"
 
 SIZE=$(du -sk "$PKG/usr" | awk '{print $1}')
 

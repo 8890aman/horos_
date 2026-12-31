@@ -190,6 +190,39 @@ private slots:
         QCOMPARE(value.c_str(), "YES");
     }
 
+    void descriptionsLoseThePatientsName_data()
+    {
+        QTest::addColumn<QByteArray>("name");
+        QTest::addColumn<QByteArray>("before");
+        QTest::addColumn<QString>("after");
+        QTest::newRow("name") << QByteArray("Miller^Ann") << QByteArray("Chest MILLER, ann 5mm") << QStringLiteral("Chest ,  5mm");
+        QTest::newRow("part of a word") << QByteArray("Ches^Lun") << QByteArray("Chest Lung") << QStringLiteral("Chest Lung");
+        QTest::newRow("initials") << QByteArray("Li^T") << QByteArray("T2 Li axial T") << QStringLiteral("T2 Li axial T");
+        QTest::newRow("number") << QByteArray("X") << QByteArray("P4^ID77001^Gated") << QStringLiteral("P4^^Gated");
+        QTest::newRow("accents") << QByteArray("M\xc3\xbcller^Zo\xc3\xab") << QByteArray("Sch\xc3\xa4" "del m\xc3\x9cller") << QStringLiteral("Schädel");
+        QTest::newRow("no spaces") << QStringLiteral("王^小东").toUtf8() << QStringLiteral("王小东胸部").toUtf8() << QStringLiteral("胸部");
+    }
+    void descriptionsLoseThePatientsName()
+    {
+        QFETCH(QByteArray, name);
+        QFETCH(QByteArray, before);
+        QFETCH(QString, after);
+        const QString folder = m_dir.filePath(QStringLiteral("described-") + QString::fromLatin1(QTest::currentDataTag()));
+        QDir().mkpath(folder);
+        const QString path = folder + QStringLiteral("/a.dcm");
+        TestImage().write(path);
+        DcmFileFormat file;
+        QVERIFY(file.loadFile(path.toUtf8().constData()).good());
+        file.getDataset()->putAndInsertString(DCM_SpecificCharacterSet, "ISO_IR 192");
+        file.getDataset()->putAndInsertString(DCM_PatientName, name.constData());
+        file.getDataset()->putAndInsertString(DCM_PatientID, "ID77001");
+        file.getDataset()->putAndInsertString(DCM_SeriesDescription, before.constData());
+        QVERIFY(file.saveFile(path.toUtf8().constData(), EXS_LittleEndianExplicit).good());
+        const QString out = folder + QStringLiteral("/out");
+        QCOMPARE(Anonymizer().anonymize(DicomScanner::scanPaths({path})[0], {}, out), QString());
+        QCOMPARE(DicomScanner::scanPaths({out})[0].seriesDescription, after);
+    }
+
     void lettersOfEveryCountry_data()
     {
         QTest::addColumn<QByteArray>("set");

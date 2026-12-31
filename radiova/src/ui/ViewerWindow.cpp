@@ -4932,8 +4932,8 @@ void ViewerWindow::showPaneContextMenu(const QPoint &globalPos, const QPoint &vi
         if (image.isNull())
             return;
         const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Export to JPEG"), QStringLiteral("radiova.jpg"), QStringLiteral("JPEG image (*.jpg)"));
-        if (!path.isEmpty())
-            image.save(path, "JPEG");
+        if (!path.isEmpty() && !image.save(path, "JPEG"))
+            QMessageBox::warning(this, QStringLiteral("Export to JPEG"), QStringLiteral("Could not save %1").arg(path));
     });
     exportMenu->addAction(QStringLiteral("Export to Raw"), this, &ViewerWindow::exportCurrentFrame);
     exportMenu->addAction(QStringLiteral("Export to TIFF"), this, [this]() {
@@ -4941,8 +4941,8 @@ void ViewerWindow::showPaneContextMenu(const QPoint &globalPos, const QPoint &vi
         if (image.isNull())
             return;
         const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Export to TIFF"), QStringLiteral("radiova.tiff"), QStringLiteral("TIFF image (*.tif *.tiff)"));
-        if (!path.isEmpty())
-            image.save(path, "TIFF");
+        if (!path.isEmpty() && !image.save(path, "TIFF"))
+            QMessageBox::warning(this, QStringLiteral("Export to TIFF"), QStringLiteral("Could not save %1").arg(path));
     });
     exportMenu->addAction(QStringLiteral("Export to DICOM file(s)"), this, [this]() {
         if (parentWidget())

@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSet>
 
 namespace
@@ -63,11 +64,44 @@ bool isGraphic(quint16 group)
     return (group >= 0x5000 && group <= 0x501e) || (group >= 0x6000 && group <= 0x601e);
 }
 
+// Matches the patient's own names and numbers, which people also type into
+// descriptions. Initials and other short pieces would match ordinary words.
+QRegularExpression patientWords(const QStringList &identity)
+{
+    static const QRegularExpression separator(QStringLiteral("[^\\p{L}\\p{M}\\p{N}]+"));
+    QStringList words;
+    for (const QString &text : identity) {
+        const QStringList versions = text.split(QRegularExpression(QStringLiteral("[=\\\\]")), Qt::SkipEmptyParts);
+        for (const QString &version : versions) {
+            const QStringList parts = version.split(separator, Qt::SkipEmptyParts);
+            // Chinese, Japanese and Korean names are written without spaces.
+            if (!parts.isEmpty() && parts.first().at(0).unicode() >= 0x2e80)
+                words << parts.join(QString());
+            for (const QString &part : parts) {
+                if (part.at(0).unicode() >= 0x2e80 ? part.size() >= 2 : part.size() >= 3)
+                    words << (part.at(0).unicode() >= 0x2e80 ? part : QStringLiteral("(?<![\\p{L}\\p{N}])%1(?![\\p{L}\\p{N}])").arg(part));
+            }
+        }
+    }
+    if (words.isEmpty())
+        return {};
+    return QRegularExpression(words.join(QLatin1Char('|')),
+                              QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+}
+
+QString withoutPatient(QString text, const QRegularExpression &words)
+{
+    return words.pattern().isEmpty() ? text : text.remove(words).trimmed();
+}
+
 class Cleaner
 {
 public:
-    Cleaner(const Anonymizer::Options &options, std::function<QString(const QString &)> uid)
+    Cleaner(const Anonymizer::Options &options, const QByteArray &characterSet, const QRegularExpression &patient,
+            std::function<QString(const QString &)> uid)
         : m_options(options)
+        , m_characterSet(characterSet)
+        , m_patient(patient)
         , m_uid(std::move(uid))
     {
     }
@@ -114,6 +148,12 @@ public:
                 if (!m_options.keepUIDs)
                     replaceUids(*element);
                 break;
+            case EVR_LO:
+            case EVR_SH:
+            case EVR_UC:
+                if (!removePatient(*element))
+                    remove << tag;
+                break;
             default:
                 break;
             }
@@ -123,6 +163,20 @@ public:
     }
 
 private:
+    // False when the text can't be written back without the patient in it.
+    bool removePatient(DcmElement &element) const
+    {
+        OFString bytes;
+        if (element.getOFStringArray(bytes).bad() || bytes.empty())
+            return true;
+        const QString before = DicomText::decode(QByteArray(bytes.c_str(), qsizetype(bytes.length())), m_characterSet);
+        const QString after = withoutPatient(before, m_patient);
+        if (after == before.trimmed())
+            return true;
+        QByteArray encoded;
+        return DicomText::encode(after, m_characterSet, encoded) && element.putString(encoded.constData()).good();
+    }
+
     void replaceUids(DcmElement &element) const
     {
         OFString text;
@@ -142,6 +196,8 @@ private:
     }
 
     const Anonymizer::Options &m_options;
+    QByteArray m_characterSet;
+    QRegularExpression m_patient;
     std::function<QString(const QString &)> m_uid;
 };
 } // namespace
@@ -180,7 +236,16 @@ QString Anonymizer::anonymizeFile(const QString &path, const Options &options, c
     if (burned == "YES")
         return QStringLiteral("%1 has writing in the picture itself, which can name the patient, so it was left out.").arg(QFileInfo(path).fileName());
 
-    Cleaner(options, [this](const QString &uid) { return replacementUid(uid); }).clean(dataset);
+    OFString named;
+    dataset.findAndGetOFStringArray(DCM_SpecificCharacterSet, named);
+    const QByteArray characterSet(named.c_str());
+    QStringList identity;
+    for (const DcmTagKey &tag : {DCM_PatientName, DCM_PatientID, DCM_OtherPatientNames, DCM_RETIRED_OtherPatientIDs, DCM_PatientBirthName}) {
+        OFString bytes;
+        if (dataset.findAndGetOFStringArray(tag, bytes).good())
+            identity << DicomText::decode(QByteArray(bytes.c_str(), qsizetype(bytes.length())), characterSet);
+    }
+    Cleaner(options, characterSet, patientWords(identity), [this](const QString &uid) { return replacementUid(uid); }).clean(dataset);
 
     const auto text = [&dataset](const DcmTagKey &tag, const QString &value) {
         OFString set;
@@ -279,14 +344,19 @@ QVector<Anonymizer::TagPreview> Anonymizer::previewTags(const StudyRecord &recor
     const QString removed = QStringLiteral("(removed)");
     const QString date = options.keepDates ? QStringLiteral("(kept)") : removed;
     const QString uid = options.keepUIDs ? QStringLiteral("(kept)") : QStringLiteral("(new UID)");
-    const QString check = QStringLiteral("(kept: check that it names nobody)");
+    // The patient's own name and number are taken out; other people's can't be found.
+    const QRegularExpression patient = patientWords({DicomText::value(dataset, gdcm::Tag(0x0010, 0x0010)), DicomText::value(dataset, gdcm::Tag(0x0010, 0x0020))});
+    const auto description = [&](quint16 element) {
+        const QString text = withoutPatient(DicomText::value(dataset, gdcm::Tag(0x0008, element)), patient);
+        return text.isEmpty() ? text : QStringLiteral("%1 (check that it names nobody)").arg(text);
+    };
     add("Patient Name (0010,0010)", 0x0010, 0x0010, options.patientName.isEmpty() ? QStringLiteral("ANONYMOUS") : options.patientName);
     add("Patient ID (0010,0020)", 0x0010, 0x0020, options.patientId.isEmpty() ? QStringLiteral("ANON") : options.patientId);
     add("Accession Number (0008,0050)", 0x0008, 0x0050, options.accessionNumber);
     add("Patient Birth Date (0010,0030)", 0x0010, 0x0030, options.patientBirthDate);
     add("Institution Name (0008,0080)", 0x0008, 0x0080, options.institutionName);
-    add("Study Description (0008,1030)", 0x0008, 0x1030, check);
-    add("Series Description (0008,103e)", 0x0008, 0x103e, check);
+    add("Study Description (0008,1030)", 0x0008, 0x1030, description(0x1030));
+    add("Series Description (0008,103e)", 0x0008, 0x103e, description(0x103e));
     add("Referring Physician (0008,0090)", 0x0008, 0x0090, removed);
     add("Study Date (0008,0020)", 0x0008, 0x0020, date);
     add("Study Instance UID (0020,000d)", 0x0020, 0x000d, uid);
