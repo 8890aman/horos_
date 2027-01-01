@@ -303,8 +303,8 @@ void paintHorosRulers(QPainter &painter, int width, int height, double scaleX, d
     const int tickCount = micron ? 20 : 5;
     const int longEvery = micron ? 10 : 5;
 
-    // Horos draws the rulers in backing pixels: 1 px lines, 5/10 px ticks,
-    // 32 px from the left and 24 px above the bottom, scaled by the screen factor.
+    // Horos draws the rulers in backing pixels: line width 1 * screen factor,
+    // 5/10 px ticks, 32 px from the left and 24 px above the bottom.
     const qreal dpr = painter.device() ? painter.device()->devicePixelRatioF() : 1.0;
     const int pixelWidth = std::max(1, qRound(width * dpr));
     const int pixelHeight = std::max(1, qRound(height * dpr));
@@ -323,7 +323,7 @@ void paintHorosRulers(QPainter &painter, int width, int height, double scaleX, d
     painter.setRenderHint(QPainter::Antialiasing, false);
     painter.scale(1.0 / dpr, 1.0 / dpr);
     QPen pen(QColor(0, 255, 0));
-    pen.setWidth(1);
+    pen.setWidthF(std::max<qreal>(1.0, dpr));
     pen.setCosmetic(true);
     painter.setPen(pen);
 

@@ -1,5 +1,7 @@
 #include "ExportDialog.h"
 
+#include "../net/ActivityCenter.h"
+
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -249,6 +251,8 @@ void ExportDialog::runExport()
 
     m_runButton->setEnabled(false);
     m_progress->setValue(0);
+    const QString exportActivity = ActivityCenter::instance().begin(QStringLiteral("Exporting..."));
+    ActivityCenter::instance().setProgress(exportActivity, 0, selected.size());
     QStringList problems;
 
     if (currentFormat() == Format::CsvList) {
@@ -261,9 +265,12 @@ void ExportDialog::runExport()
         exportRecord(selected.first(), 1, problems);
     } else {
         int index = 0;
-        for (const StudyRecord &record : selected)
+        for (const StudyRecord &record : selected) {
             exportRecord(record, ++index, problems);
+            ActivityCenter::instance().setProgress(exportActivity, index, selected.size());
+        }
     }
+    ActivityCenter::instance().end(exportActivity);
 
     m_runButton->setEnabled(true);
     m_statusLabel->setText(QStringLiteral("Done — %1").arg(dest));

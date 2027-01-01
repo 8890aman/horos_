@@ -3,23 +3,27 @@
 #
 # Usage:
 #   .\make-installer.ps1 -VtkBin "C:\vtk\bin" -GdcmBin "C:\gdcm\bin" `
+#                        -PgDir "C:\PostgreSQL\pgsql" `
 #                        [-QtBin "C:\Qt\6.10.0\msvc2022_64\bin"] `
 #                        [-Version 0.1.0] [-BuildDir ..\..\build-win]
 #
 # Requires: CMake, Qt 6 (windeployqt on PATH or -QtBin), VTK + GDCM Windows
-# builds, NSIS 3.x (makensis on PATH or $env:NSIS_HOME).
+# builds, PostgreSQL Windows binaries (extracted pgsql folder), NSIS 3.x
+# (makensis on PATH or $env:NSIS_HOME).
 # ============================================================================
 param(
     [Parameter(Mandatory=$true)][string]$VtkBin,
     [Parameter(Mandatory=$true)][string]$GdcmBin,
-    [string]$QtBin     = "",
-    [string]$Version   = "0.1.0",
-    [string]$BuildDir  = "$PSScriptRoot\..\..\build-win",
-    [string]$Generator = ""            # e.g. "Visual Studio 17 2022" or "Ninja"
+    [Parameter(Mandatory=$true)][string]$PgDir,
+    [string]$QtBin         = "",
+    [string]$VcRuntimeDir  = "",
+    [string]$Version       = "0.1.0",
+    [string]$BuildDir      = "$PSScriptRoot\..\..\build-win",
+    [string]$Generator     = ""        # e.g. "Visual Studio 17 2022" or "Ninja"
 )
 
 $ErrorActionPreference = "Stop"
-$src = Resolve-Path "$PSScriptRoot\.."
+$src = (Resolve-Path "$PSScriptRoot\..\..").Path
 
 # 1. Configure if needed ------------------------------------------------------
 if (!(Test-Path "$BuildDir\CMakeCache.txt")) {
@@ -33,7 +37,8 @@ if (!(Test-Path "$BuildDir\CMakeCache.txt")) {
 
 # 2. Stage --------------------------------------------------------------------
 & "$PSScriptRoot\collect-deps.ps1" -BuildDir $BuildDir `
-    -VtkBin $VtkBin -GdcmBin $GdcmBin -QtBin $QtBin | Out-Host
+    -VtkBin $VtkBin -GdcmBin $GdcmBin -PgDir $PgDir -QtBin $QtBin `
+    -VcRuntimeDir $VcRuntimeDir | Out-Host
 
 # 3. NSIS ---------------------------------------------------------------------
 $makensis = "makensis"

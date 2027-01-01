@@ -17,6 +17,10 @@ Radiova includes or is derived from components with their own licenses:
   * Qt 6                         — GNU LGPL v3 / commercial (The Qt Company)
   * VTK 9                        — BSD 3-Clause (Kitware)
   * GDCM                         — BSD-style (Grassroots DICOM)
+  * DCMTK                        — BSD-style (OFFIS)
+  * OpenSSL                      — Apache License 2.0
+  * PostgreSQL 18                — PostgreSQL License
+  * QuickJS (quickjs-ng)         — MIT License
   * Toolbar artwork derived from — Horos (GNU LGPL v3)
     Horos resources
   * SQLite                       — Public Domain

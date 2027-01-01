@@ -1,14 +1,11 @@
 #include "AutoQuery.h"
-#include "net/DicomTls.h"
 
+#include "../core/DatabaseStore.h"
+#include "DicomRetrieve.h"
 #include "TransferLog.h"
 
-#include <dcmtk/dcmdata/dctag.h>
-#include <dcmtk/dcmdata/dctk.h>
-#include <dcmtk/dcmdata/dcuid.h>
-#include <dcmtk/dcmnet/scu.h>
-
 #include <QDate>
+#include <QDir>
 #include <QSet>
 #include <QTimer>
 
@@ -17,101 +14,42 @@
 namespace
 {
 
-QString fromOF(const OFCondition &cond)
-{
-    return QString::fromLatin1(cond.text());
-}
-
 QString peerDescription(const DicomNode &node)
 {
     return QStringLiteral("%1@%2:%3").arg(node.calledAeTitle, node.host).arg(node.port);
 }
 
-// Sends a study-level C-MOVE to the node; the move destination AE title is
-// normally our own DicomListener so the PACS pushes the instances back.
-// Returns the number of completed sub-operations, or -1 on failure.
-int moveStudyTo(const DicomNode &node, const QString &studyInstanceUid,
-                const QString &moveDestinationAe, QString *errorMessage)
+QSet<QString> localStudyUids()
 {
-    std::unique_ptr<DcmTLSTransportLayer> tlsLayer;
-    DcmSCU scu;
-    scu.setAETitle(node.callingAeTitle.trimmed().toUtf8().constData());
-    scu.setPeerHostName(node.host.trimmed().toUtf8().constData());
-    scu.setPeerPort(static_cast<Uint16>(node.port));
-    scu.setPeerAETitle(node.calledAeTitle.trimmed().toUtf8().constData());
-    scu.setACSETimeout(15);
-    scu.setDIMSETimeout(0); // unbounded: large studies take a while to move
-    scu.setConnectionTimeout(15);
-    scu.setMaxReceivePDULength(ASC_DEFAULTMAXPDU);
-
-    OFList<OFString> syntaxes;
-    syntaxes.push_back(OFString(UID_LittleEndianExplicitTransferSyntax));
-    syntaxes.push_back(OFString(UID_BigEndianExplicitTransferSyntax));
-    syntaxes.push_back(OFString(UID_LittleEndianImplicitTransferSyntax));
-    if (scu.addPresentationContext(UID_MOVEStudyRootQueryRetrieveInformationModel, syntaxes).bad()) {
-        if (errorMessage)
-            *errorMessage = QStringLiteral("Cannot build the C-MOVE presentation context.");
-        return -1;
+    QSet<QString> ids;
+    DatabaseStore store(QStringLiteral("radiova-autoquery"));
+    if (!store.open())
+        return ids;
+    for (const StudyRecord &record : store.loadSeries()) {
+        if (!record.studyInstanceUid.isEmpty())
+            ids.insert(record.studyInstanceUid);
     }
+    return ids;
+}
 
-    const auto fail = [&](const QString &message) {
-        if (errorMessage)
-            *errorMessage = message;
-        scu.freeNetwork();
-        return -1;
-    };
-
-    OFCondition link = DicomTls::initNetwork(scu, node, tlsLayer);
-    if (link.bad())
-        return fail(QStringLiteral("Cannot initialise the network for C-MOVE: %1").arg(QString::fromUtf8(link.text())));
-    if ((link = scu.negotiateAssociation()).bad())
-        return fail(QStringLiteral("The PACS rejected the C-MOVE association: %1").arg(QString::fromUtf8(link.text())));
-
-    const T_ASC_PresentationContextID presId =
-        scu.findPresentationContextID(UID_MOVEStudyRootQueryRetrieveInformationModel, OFString(""));
-    if (presId == 0) {
-        scu.releaseAssociation();
-        return fail(QStringLiteral("The PACS did not accept Study Root C-MOVE presentation contexts."));
+bool pullStudy(const AutoQuery::Options &options, const QString &studyInstanceUid, QString *error,
+               const RetrieveProgress &progress)
+{
+    const RetrieveTarget target(studyInstanceUid);
+    if (options.pacs.retrieveMode == 1)
+        return DicomRetrieve::getStudy(options.node, target, options.outputDirectory, error, progress);
+    if (options.pacs.retrieveMode == 2)
+        return DicomRetrieve::retrieveWado(options.pacs, target, options.outputDirectory, error, progress);
+    if (options.moveDestinationAeTitle.trimmed().isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Auto pull needs the local listener AE title for C-MOVE.");
+        return false;
     }
-
-    DcmDataset identifier;
-    identifier.putAndInsertString(DCM_QueryRetrieveLevel, "STUDY");
-    identifier.putAndInsertString(DCM_StudyInstanceUID,
-                                  studyInstanceUid.trimmed().toUtf8().constData());
-
-    OFList<RetrieveResponse *> responses;
-    OFCondition cond = scu.sendMOVERequest(presId,
-                                           OFString(moveDestinationAe.trimmed().toUtf8().constData()),
-                                           &identifier, &responses);
-    scu.releaseAssociation();
-    scu.freeNetwork();
-
-    int completed = -1;
-    if (cond.good() && !responses.empty()) {
-        RetrieveResponse *final = responses.back();
-        completed = 0;
-        for (RetrieveResponse *rsp : responses)
-            completed += rsp->m_numberOfCompletedSubops;
-        if (final->m_status != STATUS_Success && (final->m_status & 0xf000) != 0xb000) {
-            if (errorMessage)
-                *errorMessage = QStringLiteral("C-MOVE ended with DIMSE status 0x%1")
-                                    .arg(final->m_status, 4, 16, QLatin1Char('0'));
-            completed = -1;
-        }
-    } else if (errorMessage) {
-        *errorMessage = cond.bad()
-            ? QStringLiteral("C-MOVE failed: %1").arg(fromOF(cond))
-            : QStringLiteral("C-MOVE returned no responses.");
-    }
-
-    for (RetrieveResponse *rsp : responses)
-        delete rsp;
-    return completed;
+    return DicomRetrieve::moveStudyToAe(options.node, target, options.moveDestinationAeTitle, error,
+                                        options.listenerPort, progress);
 }
 
 } // namespace
-
-// ---------------------------------------------------------------------------
 
 class AutoQuery::Worker : public QObject
 {
@@ -121,6 +59,11 @@ public:
     explicit Worker(const AutoQuery::Options &options)
         : m_options(options)
     {
+        // The timer must belong to this worker. A timer created on the GUI
+        // thread stops being reliable once the window is minimized or covered,
+        // and time-based retrieval has to keep polling in the background.
+        m_timer.setParent(this);
+        m_timer.setTimerType(Qt::PreciseTimer);
         m_timer.setInterval(qMax(30, options.intervalSeconds) * 1000);
         m_timer.setSingleShot(false);
         connect(&m_timer, &QTimer::timeout, this, [this]() { pollCycle(); });
@@ -129,7 +72,7 @@ public:
     Q_INVOKABLE void start()
     {
         m_timer.start();
-        pollCycle(); // immediate first poll
+        pollCycle();
     }
 
     Q_INVOKABLE void cancel()
@@ -141,7 +84,7 @@ public:
     Q_INVOKABLE void pollCycle()
     {
         if (m_busy.exchange(true))
-            return; // previous poll still running
+            return;
 
         const QString peer = peerDescription(m_options.node);
         StudyQueryFilter filter = m_options.filter;
@@ -159,14 +102,17 @@ public:
             return;
         }
 
+        const QSet<QString> local = localStudyUids();
         QVector<RemoteStudy> fresh;
         for (const RemoteStudy &study : studies) {
             if (study.studyInstanceUid.isEmpty())
                 continue;
-            if (!m_seenUids.contains(study.studyInstanceUid)) {
+            if (local.contains(study.studyInstanceUid)) {
                 m_seenUids.insert(study.studyInstanceUid);
-                fresh << study;
+                continue;
             }
+            if (!m_seenUids.contains(study.studyInstanceUid))
+                fresh << study;
         }
 
         TransferLog::instance().info(
@@ -180,24 +126,48 @@ public:
         if (!fresh.isEmpty())
             emit newStudiesAvailable(fresh);
 
-        if (m_options.autoRetrieve && !m_options.moveDestinationAeTitle.trimmed().isEmpty()) {
+        if (m_options.autoRetrieve && !fresh.isEmpty()) {
+            if ((m_options.pacs.retrieveMode == 1 || m_options.pacs.retrieveMode == 2)
+                && !m_options.outputDirectory.isEmpty())
+                QDir().mkpath(m_options.outputDirectory);
+            const bool usesListener = m_options.pacs.retrieveMode == 0;
+            emit pullStarted(fresh.size(), usesListener);
+            int expected = 0;
+            for (const RemoteStudy &study : fresh)
+                expected += study.instanceCount.toInt();
+            if (expected > 0)
+                emit pullProgress(0, expected);
+            int already = 0;
             for (const RemoteStudy &study : fresh) {
                 if (m_cancel.load())
                     break;
                 QString moveError;
-                const int moved = moveStudyTo(m_options.node, study.studyInstanceUid,
-                                              m_options.moveDestinationAeTitle, &moveError);
-                const bool success = moved >= 0;
+                int studyReceived = 0;
+                const int studyExpected = study.instanceCount.toInt();
+                const bool success = pullStudy(m_options, study.studyInstanceUid, &moveError,
+                    [this, already, studyExpected, &studyReceived](int received, int remaining) {
+                        studyReceived = qMax(studyReceived, received);
+                        int left = remaining;
+                        if (left < 0 && studyExpected > 0)
+                            left = qMax(0, studyExpected - received);
+                        emit pullProgress(already + received, left);
+                    });
+                already += studyReceived;
+                if (success)
+                    m_seenUids.insert(study.studyInstanceUid);
                 const QString message = success
-                    ? QStringLiteral("C-MOVE accepted (%1 instance(s) announced)").arg(moved)
+                    ? QStringLiteral("Auto pull finished")
                     : moveError;
                 TransferLog::instance().log(success ? QStringLiteral("Info") : QStringLiteral("Error"),
-                                            QStringLiteral("C-MOVE %1 (%2): %3")
-                                                .arg(study.studyInstanceUid, study.patientName, message),
+                                            QStringLiteral("Auto pull %1: %2").arg(study.studyInstanceUid, message),
                                             QStringLiteral("Query"), peer,
                                             success ? QStringLiteral("Success") : QStringLiteral("Failed"));
                 emit studyRetrieveFinished(study.studyInstanceUid, success, message);
             }
+            emit pullFinished();
+        } else {
+            for (const RemoteStudy &study : fresh)
+                m_seenUids.insert(study.studyInstanceUid);
         }
 
         m_busy.store(false);
@@ -206,7 +176,10 @@ public:
 signals:
     void pollFinished(int totalStudies, int newStudies);
     void newStudiesAvailable(const QVector<RemoteStudy> &studies);
+    void pullStarted(int studies, bool usesListener);
+    void pullProgress(int received, int remaining);
     void studyRetrieveFinished(const QString &studyInstanceUid, bool success, const QString &message);
+    void pullFinished();
     void errorOccurred(const QString &message);
 
 private:
@@ -216,8 +189,6 @@ private:
     std::atomic_bool m_cancel{false};
     std::atomic_bool m_busy{false};
 };
-
-// ---------------------------------------------------------------------------
 
 AutoQuery::AutoQuery(QObject *parent)
     : QObject(parent)
@@ -236,13 +207,17 @@ void AutoQuery::start(const Options &options)
     if (m_running)
         return;
 
+    m_options = options;
     m_worker = new Worker(options);
     m_worker->moveToThread(&m_thread);
 
     connect(&m_thread, &QThread::started, m_worker, [this]() { m_worker->start(); });
     connect(m_worker, &Worker::pollFinished, this, &AutoQuery::pollFinished);
     connect(m_worker, &Worker::newStudiesAvailable, this, &AutoQuery::newStudiesAvailable);
+    connect(m_worker, &Worker::pullStarted, this, &AutoQuery::pullStarted);
+    connect(m_worker, &Worker::pullProgress, this, &AutoQuery::pullProgress);
     connect(m_worker, &Worker::studyRetrieveFinished, this, &AutoQuery::studyRetrieveFinished);
+    connect(m_worker, &Worker::pullFinished, this, &AutoQuery::pullFinished);
     connect(m_worker, &Worker::errorOccurred, this, &AutoQuery::errorOccurred);
     connect(&m_thread, &QThread::finished, this, [this]() {
         m_running = false;
@@ -261,7 +236,7 @@ void AutoQuery::stop()
     QMetaObject::invokeMethod(m_worker, "cancel", Qt::QueuedConnection);
     m_thread.quit();
     if (!m_thread.wait(8000)) {
-        m_thread.terminate(); // last resort: a blocking C-FIND/C-MOVE
+        m_thread.terminate();
         m_thread.wait(2000);
     }
     m_worker->deleteLater();
@@ -272,6 +247,11 @@ void AutoQuery::stop()
 bool AutoQuery::isRunning() const
 {
     return m_running;
+}
+
+AutoQuery::Options AutoQuery::options() const
+{
+    return m_options;
 }
 
 void AutoQuery::triggerNow()

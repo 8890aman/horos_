@@ -52,6 +52,9 @@ public:
     // enqueues a send for every matching enabled rule. Returns the names
     // of the rules that matched.
     QStringList routeFile(const QString &filePath);
+    // Same rules, applied to every newly added file. Matching files are
+    // batched per rule, the way Horos forwards a study.
+    QStringList routeFiles(const QStringList &filePaths);
 
     int pendingJobs() const;
     void cancelAll();
@@ -72,6 +75,7 @@ private:
         QString ruleName;
         PacsNode destination;
         QStringList files;
+        int retries = 3;
     };
 
     void startNextJob();

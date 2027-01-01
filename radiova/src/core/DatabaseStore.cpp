@@ -1,13 +1,144 @@
 #include "DatabaseStore.h"
 
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
-#include <QPair>
+#include <QHash>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
+#include <QTcpSocket>
+#include <QThread>
 #include <QVariant>
+
+namespace {
+
+constexpr int kPostgresPort = 54329;
+const QString kPostgresUser = QStringLiteral("radiova");
+const QString kPostgresHost = QStringLiteral("127.0.0.1");
+
+QString postgresPrefix()
+{
+#ifdef Q_OS_WIN
+    const QString besideApp = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("pgsql"));
+    if (QFileInfo::exists(QDir(besideApp).filePath(QStringLiteral("bin/pg_ctl.exe"))))
+        return besideApp;
+    const QString local = QDir::home().filePath(QStringLiteral(".local/radiova-postgres/pgsql"));
+    if (QFileInfo::exists(QDir(local).filePath(QStringLiteral("bin/pg_ctl.exe"))))
+        return local;
+    return besideApp;
+#else
+    return QDir::home().filePath(QStringLiteral(".local/radiova-postgres"));
+#endif
+}
+
+QString postgresBin(const QString &name)
+{
+#ifdef Q_OS_WIN
+    return QDir(postgresPrefix()).filePath(QStringLiteral("bin/") + name + QStringLiteral(".exe"));
+#else
+    return QDir(postgresPrefix()).filePath(QStringLiteral("usr/lib/postgresql/18/bin/") + name);
+#endif
+}
+
+QString postgresDataDir()
+{
+    return QDir::home().filePath(QStringLiteral(".local/share/Radiova/postgres"));
+}
+
+QString postgresLibDir()
+{
+    return QDir(postgresPrefix()).filePath(QStringLiteral("usr/lib/x86_64-linux-gnu"));
+}
+
+QString postgresPluginDir()
+{
+    return QDir(postgresPrefix()).filePath(QStringLiteral("usr/lib/x86_64-linux-gnu/qt6/plugins"));
+}
+
+bool serverAcceptsConnections()
+{
+    QTcpSocket socket;
+    socket.connectToHost(kPostgresHost, kPostgresPort);
+    const bool ok = socket.waitForConnected(250);
+    socket.close();
+    return ok;
+}
+
+#ifdef Q_OS_WIN
+QString postgresWindowsPath()
+{
+    const QString bin = QFileInfo(postgresBin(QStringLiteral("pg_ctl"))).absolutePath();
+    // The VC runtime is a PATH fallback so a system/installed runtime (or
+    // Wine's) is preferred; pgsql\vcrt is used only when none is present.
+    const QString vcrt = QDir(postgresPrefix()).filePath(QStringLiteral("vcrt"));
+    if (QDir(vcrt).exists())
+        return bin + QLatin1Char(';') + vcrt;
+    return bin;
+}
+#endif
+
+QProcessEnvironment postgresEnvironment()
+{
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+#ifdef Q_OS_WIN
+    env.insert(QStringLiteral("PATH"), postgresWindowsPath() + QLatin1Char(';') + env.value(QStringLiteral("PATH")));
+#else
+    const QString libs = postgresLibDir();
+    const QString existing = env.value(QStringLiteral("LD_LIBRARY_PATH"));
+    env.insert(QStringLiteral("LD_LIBRARY_PATH"), existing.isEmpty() ? libs : libs + QLatin1Char(':') + existing);
+    env.insert(QStringLiteral("PATH"), QFileInfo(postgresBin(QStringLiteral("pg_ctl"))).absolutePath()
+                                           + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+#endif
+    return env;
+}
+
+bool runPostgresTool(const QString &program, const QStringList &arguments, QString *error)
+{
+    QProcess process;
+    process.setProcessEnvironment(postgresEnvironment());
+    process.start(program, arguments);
+    if (!process.waitForFinished(30000)) {
+        process.kill();
+        if (error)
+            *error = QStringLiteral("PostgreSQL tool timed out: %1").arg(program);
+        return false;
+    }
+    if (process.exitCode() != 0) {
+        if (error) {
+            *error = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+            if (error->isEmpty())
+                *error = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+            if (error->isEmpty())
+                *error = QStringLiteral("%1 failed").arg(QFileInfo(program).fileName());
+        }
+        return false;
+    }
+    return true;
+}
+
+void addSqlDriverPath()
+{
+    const QString plugins = postgresPluginDir();
+    if (QDir(plugins).exists())
+        QCoreApplication::addLibraryPath(plugins);
+    const QString besideApp = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("sqldrivers"));
+    if (QDir(besideApp).exists())
+        QCoreApplication::addLibraryPath(QCoreApplication::applicationDirPath());
+}
+
+QString catalogNameForPath(const QString &databasePath)
+{
+    const QByteArray hash = QCryptographicHash::hash(
+        QFileInfo(databasePath).absoluteFilePath().toUtf8(), QCryptographicHash::Sha1).toHex();
+    return QStringLiteral("radiova_") + QString::fromLatin1(hash.left(16));
+}
+
+} // namespace
 
 DatabaseStore::DatabaseStore(const QString &connectionName)
     : m_connectionName(connectionName)
@@ -25,6 +156,107 @@ DatabaseStore::~DatabaseStore()
     }
 }
 
+QString DatabaseStore::catalogDatabaseName() const
+{
+    return catalogNameForPath(m_databasePath);
+}
+
+bool DatabaseStore::ensureServer()
+{
+    if (serverAcceptsConnections())
+        return true;
+
+    const QString dataDir = postgresDataDir();
+    const QString initdb = postgresBin(QStringLiteral("initdb"));
+    const QString pgCtl = postgresBin(QStringLiteral("pg_ctl"));
+    if (!QFileInfo::exists(pgCtl)) {
+        m_errorString = QStringLiteral("PostgreSQL is not available. Radiova looks for a local server on port %1.")
+                            .arg(kPostgresPort);
+        return false;
+    }
+
+    QDir().mkpath(dataDir);
+    if (!QFileInfo::exists(QDir(dataDir).filePath(QStringLiteral("PG_VERSION")))) {
+        QString error;
+        if (!runPostgresTool(initdb,
+                             {QStringLiteral("-D"), dataDir, QStringLiteral("--auth=trust"),
+                              QStringLiteral("--username=") + kPostgresUser, QStringLiteral("--no-instructions")},
+                             &error)) {
+            m_errorString = QStringLiteral("Could not create the PostgreSQL catalog: %1").arg(error);
+            return false;
+        }
+    }
+
+    QString error;
+    if (!runPostgresTool(pgCtl,
+                         {QStringLiteral("-D"), dataDir, QStringLiteral("-l"),
+                          QDir(dataDir).filePath(QStringLiteral("server.log")),
+                          QStringLiteral("-o"),
+#ifdef Q_OS_WIN
+                          QStringLiteral("-p %1 -c listen_addresses=127.0.0.1").arg(kPostgresPort),
+#else
+                          QStringLiteral("-p %1 -k /tmp -c listen_addresses=127.0.0.1").arg(kPostgresPort),
+#endif
+                          QStringLiteral("start")},
+                         &error)) {
+        if (!serverAcceptsConnections()) {
+            m_errorString = QStringLiteral("Could not start PostgreSQL: %1").arg(error);
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 40; ++i) {
+        if (serverAcceptsConnections())
+            return true;
+        QThread::msleep(100);
+    }
+    m_errorString = QStringLiteral("PostgreSQL did not start on port %1.").arg(kPostgresPort);
+    return false;
+}
+
+bool DatabaseStore::ensureCatalogDatabase(const QString &databaseName)
+{
+    const QString adminName = m_connectionName + QStringLiteral("-admin");
+    {
+        QSqlDatabase admin = QSqlDatabase::addDatabase(QStringLiteral("QPSQL"), adminName);
+        admin.setHostName(kPostgresHost);
+        admin.setPort(kPostgresPort);
+        admin.setDatabaseName(QStringLiteral("postgres"));
+        admin.setUserName(kPostgresUser);
+        admin.setConnectOptions(QStringLiteral("connect_timeout=3"));
+        if (!admin.open()) {
+            m_errorString = admin.lastError().text();
+            admin = QSqlDatabase();
+            QSqlDatabase::removeDatabase(adminName);
+            return false;
+        }
+
+        QSqlQuery exists(admin);
+        exists.prepare(QStringLiteral("SELECT 1 FROM pg_database WHERE datname = ?"));
+        exists.addBindValue(databaseName);
+        if (!exists.exec()) {
+            m_errorString = exists.lastError().text();
+            admin.close();
+            admin = QSqlDatabase();
+            QSqlDatabase::removeDatabase(adminName);
+            return false;
+        }
+        if (!exists.next()) {
+            QSqlQuery create(admin);
+            if (!create.exec(QStringLiteral("CREATE DATABASE %1").arg(databaseName))) {
+                m_errorString = create.lastError().text();
+                admin.close();
+                admin = QSqlDatabase();
+                QSqlDatabase::removeDatabase(adminName);
+                return false;
+            }
+        }
+        admin.close();
+    }
+    QSqlDatabase::removeDatabase(adminName);
+    return true;
+}
+
 bool DatabaseStore::open()
 {
     if (m_open)
@@ -33,14 +265,43 @@ bool DatabaseStore::open()
     const QFileInfo databaseFile(m_databasePath);
     QDir().mkpath(databaseFile.absolutePath());
 
-    m_database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
-    m_database.setDatabaseName(m_databasePath);
+    addSqlDriverPath();
+#ifdef Q_OS_WIN
+    // qsqlpsql.dll loads LIBPQ.dll from the bundled server directory.
+    const QString postgresBinDir = QFileInfo(postgresBin(QStringLiteral("pg_ctl"))).absolutePath();
+    if (QDir(postgresBinDir).exists()) {
+        const QByteArray path = qgetenv("PATH");
+        const QByteArray prefix = QDir::toNativeSeparators(postgresWindowsPath()).toLocal8Bit();
+        if (!path.startsWith(prefix))
+            qputenv("PATH", prefix + ';' + path);
+    }
+#endif
+    if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QPSQL"))) {
+        m_errorString = QStringLiteral("The Qt PostgreSQL driver is missing.");
+        return false;
+    }
+    if (!ensureServer())
+        return false;
+
+    const QString databaseName = catalogDatabaseName();
+    if (!ensureCatalogDatabase(databaseName))
+        return false;
+
+    m_database = QSqlDatabase::addDatabase(QStringLiteral("QPSQL"), m_connectionName);
+    m_database.setHostName(kPostgresHost);
+    m_database.setPort(kPostgresPort);
+    m_database.setDatabaseName(databaseName);
+    m_database.setUserName(kPostgresUser);
+    m_database.setConnectOptions(QStringLiteral("connect_timeout=3"));
     if (!m_database.open()) {
         m_errorString = m_database.lastError().text();
         return false;
     }
 
-    m_open = createSchema();
+    QSqlQuery quiet(m_database);
+    quiet.exec(QStringLiteral("SET client_min_messages TO WARNING"));
+
+    m_open = createSchema() && migrateSqliteIfNeeded();
     return m_open;
 }
 
@@ -76,12 +337,13 @@ QVector<StudyRecord> DatabaseStore::loadSeries()
                study_time, comments, locked, date_added, date_opened,
                series_number, series_date, series_time
         FROM series
-        ORDER BY patient_name COLLATE NOCASE, study_date DESC, series_description COLLATE NOCASE
+        ORDER BY lower(patient_name), study_date DESC, lower(series_description)
     )"))) {
         m_errorString = seriesQuery.lastError().text();
         return records;
     }
 
+    QHash<QString, int> indexByKey;
     while (seriesQuery.next()) {
         StudyRecord record;
         record.seriesKey = seriesQuery.value(0).toString();
@@ -112,19 +374,29 @@ QVector<StudyRecord> DatabaseStore::loadSeries()
         record.seriesNumber = seriesQuery.value(25).toString();
         record.seriesDate = seriesQuery.value(26).toString();
         record.seriesTime = seriesQuery.value(27).toString();
-
-        QSqlQuery filesQuery(m_database);
-        filesQuery.prepare(QStringLiteral("SELECT file_path FROM files WHERE series_key = ? ORDER BY position"));
-        filesQuery.addBindValue(record.seriesKey);
-        if (filesQuery.exec()) {
-            while (filesQuery.next())
-                record.filePaths << filesQuery.value(0).toString();
-        }
-        if (!record.filePaths.isEmpty())
-            records << record;
+        indexByKey.insert(record.seriesKey, records.size());
+        records << record;
     }
 
-    return records;
+    QSqlQuery filesQuery(m_database);
+    if (!filesQuery.exec(QStringLiteral("SELECT series_key, file_path FROM files ORDER BY series_key, position"))) {
+        m_errorString = filesQuery.lastError().text();
+        return {};
+    }
+    while (filesQuery.next()) {
+        const auto found = indexByKey.constFind(filesQuery.value(0).toString());
+        if (found == indexByKey.cend())
+            continue;
+        records[*found].filePaths << filesQuery.value(1).toString();
+    }
+
+    QVector<StudyRecord> withFiles;
+    withFiles.reserve(records.size());
+    for (StudyRecord &record : records) {
+        if (!record.filePaths.isEmpty())
+            withFiles << record;
+    }
+    return withFiles;
 }
 
 bool DatabaseStore::saveSeries(const QVector<StudyRecord> &records)
@@ -179,9 +451,6 @@ bool DatabaseStore::saveSeries(const QVector<StudyRecord> &records)
     QSqlQuery deleteFiles(m_database);
     deleteFiles.prepare(QStringLiteral("DELETE FROM files WHERE series_key = ?"));
 
-    QSqlQuery insertFile(m_database);
-    insertFile.prepare(QStringLiteral("INSERT OR REPLACE INTO files(series_key, file_path, position) VALUES(?, ?, ?)"));
-
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
 
     for (const StudyRecord &record : records) {
@@ -228,16 +497,28 @@ bool DatabaseStore::saveSeries(const QVector<StudyRecord> &records)
         }
         deleteFiles.finish();
 
-        for (int position = 0; position < record.filePaths.size(); ++position) {
-            insertFile.addBindValue(record.seriesKey);
-            insertFile.addBindValue(record.filePaths.at(position));
-            insertFile.addBindValue(position);
+        const int chunk = 200;
+        for (int start = 0; start < record.filePaths.size(); start += chunk) {
+            const int count = qMin(chunk, record.filePaths.size() - start);
+            QString sql = QStringLiteral("INSERT INTO files(series_key, file_path, position) VALUES ");
+            for (int i = 0; i < count; ++i) {
+                if (i)
+                    sql += QLatin1Char(',');
+                sql += QStringLiteral("(?, ?, ?)");
+            }
+            sql += QStringLiteral(" ON CONFLICT (series_key, file_path) DO UPDATE SET position = excluded.position");
+            QSqlQuery insertFile(m_database);
+            insertFile.prepare(sql);
+            for (int i = 0; i < count; ++i) {
+                insertFile.addBindValue(record.seriesKey);
+                insertFile.addBindValue(record.filePaths.at(start + i));
+                insertFile.addBindValue(start + i);
+            }
             if (!insertFile.exec()) {
                 m_errorString = insertFile.lastError().text();
                 m_database.rollback();
                 return false;
             }
-            insertFile.finish();
         }
     }
 
@@ -255,7 +536,7 @@ QVector<DatabaseStore::Album> DatabaseStore::albums() const
         return result;
 
     QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("SELECT id, name, rule_json FROM albums ORDER BY name COLLATE NOCASE")))
+    if (!query.exec(QStringLiteral("SELECT id, name, rule_json FROM albums ORDER BY lower(name)")))
         return result;
 
     while (query.next()) {
@@ -274,14 +555,14 @@ int DatabaseStore::createAlbum(const QString &name, const QString &ruleJson)
         return -1;
 
     QSqlQuery query(m_database);
-    query.prepare(QStringLiteral("INSERT INTO albums(name, rule_json) VALUES(?, ?)"));
+    query.prepare(QStringLiteral("INSERT INTO albums(name, rule_json) VALUES(?, ?) RETURNING id"));
     query.addBindValue(name.trimmed());
     query.addBindValue(ruleJson);
-    if (!query.exec()) {
+    if (!query.exec() || !query.next()) {
         m_errorString = query.lastError().text();
         return -1;
     }
-    return query.lastInsertId().toInt();
+    return query.value(0).toInt();
 }
 
 bool DatabaseStore::renameAlbum(int albumId, const QString &name)
@@ -343,7 +624,8 @@ bool DatabaseStore::addToAlbum(int albumId, const QStringList &seriesKeys)
         return false;
 
     QSqlQuery query(m_database);
-    query.prepare(QStringLiteral("INSERT OR IGNORE INTO album_items(album_id, series_key) VALUES(?, ?)"));
+    query.prepare(QStringLiteral(
+        "INSERT INTO album_items(album_id, series_key) VALUES(?, ?) ON CONFLICT DO NOTHING"));
     for (const QString &key : seriesKeys) {
         query.addBindValue(albumId);
         query.addBindValue(key);
@@ -385,7 +667,7 @@ QHash<QString, QStringList> DatabaseStore::seriesAlbumNames() const
     if (!query.exec(QStringLiteral(R"(
         SELECT album_items.series_key, albums.name
         FROM album_items JOIN albums ON albums.id = album_items.album_id
-        ORDER BY albums.name COLLATE NOCASE
+        ORDER BY lower(albums.name)
     )")))
         return names;
 
@@ -524,114 +806,248 @@ QString DatabaseStore::dataDirectory() const
 bool DatabaseStore::createSchema()
 {
     QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral(R"(
-        CREATE TABLE IF NOT EXISTS series(
-            series_key TEXT PRIMARY KEY,
-            patient_name TEXT,
-            patient_id TEXT,
-            study_date TEXT,
-            modality TEXT,
-            study_description TEXT,
-            series_description TEXT,
-            study_instance_uid TEXT,
-            series_instance_uid TEXT,
-            rows INTEGER,
-            columns INTEGER,
-            row_spacing REAL,
-            column_spacing REAL,
-            patient_age TEXT,
-            patient_birth_date TEXT,
-            accession_number TEXT,
-            study_id TEXT,
-            referring_physician TEXT,
-            performing_physician TEXT,
-            institution_name TEXT,
-            study_time TEXT,
-            comments TEXT,
-            locked INTEGER DEFAULT 0,
-            date_added TEXT,
-            date_opened TEXT,
-            series_number TEXT,
-            series_date TEXT,
-            series_time TEXT
-        )
-    )"))) {
-        m_errorString = query.lastError().text();
-        return false;
-    }
-
-    QStringList existingColumns;
-    if (!query.exec(QStringLiteral("PRAGMA table_info(series)"))) {
-        m_errorString = query.lastError().text();
-        return false;
-    }
-    while (query.next())
-        existingColumns << query.value(1).toString();
-
-    const QVector<QPair<QString, QString>> metadataColumns = {
-        {QStringLiteral("patient_age"), QStringLiteral("TEXT")},
-        {QStringLiteral("patient_birth_date"), QStringLiteral("TEXT")},
-        {QStringLiteral("accession_number"), QStringLiteral("TEXT")},
-        {QStringLiteral("study_id"), QStringLiteral("TEXT")},
-        {QStringLiteral("referring_physician"), QStringLiteral("TEXT")},
-        {QStringLiteral("performing_physician"), QStringLiteral("TEXT")},
-        {QStringLiteral("institution_name"), QStringLiteral("TEXT")},
-        {QStringLiteral("study_time"), QStringLiteral("TEXT")},
-        {QStringLiteral("comments"), QStringLiteral("TEXT")},
-        {QStringLiteral("locked"), QStringLiteral("INTEGER DEFAULT 0")},
-        {QStringLiteral("date_added"), QStringLiteral("TEXT")},
-        {QStringLiteral("date_opened"), QStringLiteral("TEXT")},
-        {QStringLiteral("series_number"), QStringLiteral("TEXT")},
-        {QStringLiteral("series_date"), QStringLiteral("TEXT")},
-        {QStringLiteral("series_time"), QStringLiteral("TEXT")}
+    const QStringList statements = {
+        QStringLiteral(R"(
+            CREATE TABLE IF NOT EXISTS series(
+                series_key TEXT PRIMARY KEY,
+                patient_name TEXT,
+                patient_id TEXT,
+                study_date TEXT,
+                modality TEXT,
+                study_description TEXT,
+                series_description TEXT,
+                study_instance_uid TEXT,
+                series_instance_uid TEXT,
+                rows INTEGER,
+                columns INTEGER,
+                row_spacing DOUBLE PRECISION,
+                column_spacing DOUBLE PRECISION,
+                patient_age TEXT,
+                patient_birth_date TEXT,
+                accession_number TEXT,
+                study_id TEXT,
+                referring_physician TEXT,
+                performing_physician TEXT,
+                institution_name TEXT,
+                study_time TEXT,
+                comments TEXT,
+                locked INTEGER DEFAULT 0,
+                date_added TEXT,
+                date_opened TEXT,
+                series_number TEXT,
+                series_date TEXT,
+                series_time TEXT
+            )
+        )"),
+        QStringLiteral(R"(
+            CREATE TABLE IF NOT EXISTS files(
+                series_key TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY(series_key, file_path)
+            )
+        )"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS files_series_position ON files(series_key, position)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_patient_id ON series(patient_id)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_study_date ON series(study_date)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_modality ON series(modality)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_study_uid ON series(study_instance_uid)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_series_uid ON series(series_instance_uid)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS series_name_date ON series(lower(patient_name), study_date DESC)"),
+        QStringLiteral(R"(
+            CREATE TABLE IF NOT EXISTS albums(
+                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                name TEXT NOT NULL,
+                rule_json TEXT
+            )
+        )"),
+        QStringLiteral(R"(
+            CREATE TABLE IF NOT EXISTS album_items(
+                album_id INTEGER NOT NULL,
+                series_key TEXT NOT NULL,
+                PRIMARY KEY(album_id, series_key)
+            )
+        )"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS album_items_series ON album_items(series_key)")
     };
-    for (const auto &column : metadataColumns) {
-        if (existingColumns.contains(column.first))
-            continue;
-        if (!query.exec(QStringLiteral("ALTER TABLE series ADD COLUMN %1 %2").arg(column.first, column.second))) {
+
+    for (const QString &statement : statements) {
+        if (!query.exec(statement)) {
             m_errorString = query.lastError().text();
             return false;
         }
     }
+    return true;
+}
 
-    if (!query.exec(QStringLiteral(R"(
-        CREATE TABLE IF NOT EXISTS files(
-            series_key TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            position INTEGER NOT NULL,
-            PRIMARY KEY(series_key, file_path)
-        )
-    )"))) {
-        m_errorString = query.lastError().text();
+bool DatabaseStore::migrateSqliteIfNeeded()
+{
+    if (!QFileInfo::exists(m_databasePath) || !QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE")))
+        return true;
+
+    QSqlQuery count(m_database);
+    if (!count.exec(QStringLiteral("SELECT COUNT(*) FROM series")) || !count.next()) {
+        m_errorString = count.lastError().text();
         return false;
     }
+    if (count.value(0).toInt() > 0)
+        return true;
 
-    if (!query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS files_series_position ON files(series_key, position)"))) {
-        m_errorString = query.lastError().text();
-        return false;
+    const QString sqliteName = m_connectionName + QStringLiteral("-sqlite");
+    bool migrated = false;
+    {
+        QSqlDatabase sqlite = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), sqliteName);
+        sqlite.setDatabaseName(m_databasePath);
+        if (!sqlite.open()) {
+            m_errorString = sqlite.lastError().text();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return false;
+        }
+
+        QSqlQuery sqliteCount(sqlite);
+        if (!sqliteCount.exec(QStringLiteral("SELECT COUNT(*) FROM series")) || !sqliteCount.next()) {
+            sqlite.close();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return true;
+        }
+        if (sqliteCount.value(0).toInt() == 0) {
+            sqlite.close();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return true;
+        }
+
+        if (!m_database.transaction()) {
+            m_errorString = m_database.lastError().text();
+            sqlite.close();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return false;
+        }
+
+        QSqlQuery readSeries(sqlite);
+        if (!readSeries.exec(QStringLiteral(R"(
+            SELECT series_key, patient_name, patient_id, study_date, modality, study_description,
+                   series_description, study_instance_uid, series_instance_uid, rows, columns,
+                   row_spacing, column_spacing, patient_age, patient_birth_date, accession_number,
+                   study_id, referring_physician, performing_physician, institution_name,
+                   study_time, comments, locked, date_added, date_opened,
+                   series_number, series_date, series_time
+            FROM series
+        )"))) {
+            m_errorString = readSeries.lastError().text();
+            m_database.rollback();
+            sqlite.close();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return false;
+        }
+
+        QSqlQuery insertSeries(m_database);
+        insertSeries.prepare(QStringLiteral(R"(
+            INSERT INTO series(series_key, patient_name, patient_id, study_date, modality,
+                               study_description, series_description, study_instance_uid,
+                               series_instance_uid, rows, columns, row_spacing, column_spacing,
+                               patient_age, patient_birth_date, accession_number, study_id,
+                               referring_physician, performing_physician, institution_name,
+                               study_time, comments, locked, date_added, date_opened,
+                               series_number, series_date, series_time)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (series_key) DO NOTHING
+        )"));
+        while (readSeries.next()) {
+            for (int i = 0; i < 28; ++i)
+                insertSeries.addBindValue(readSeries.value(i));
+            if (!insertSeries.exec()) {
+                m_errorString = insertSeries.lastError().text();
+                m_database.rollback();
+                sqlite.close();
+                sqlite = QSqlDatabase();
+                QSqlDatabase::removeDatabase(sqliteName);
+                return false;
+            }
+            insertSeries.finish();
+        }
+
+        QSqlQuery readFiles(sqlite);
+        if (readFiles.exec(QStringLiteral("SELECT series_key, file_path, position FROM files"))) {
+            QSqlQuery insertFile(m_database);
+            insertFile.prepare(QStringLiteral(
+                "INSERT INTO files(series_key, file_path, position) VALUES(?, ?, ?) ON CONFLICT DO NOTHING"));
+            while (readFiles.next()) {
+                insertFile.addBindValue(readFiles.value(0));
+                insertFile.addBindValue(readFiles.value(1));
+                insertFile.addBindValue(readFiles.value(2));
+                if (!insertFile.exec()) {
+                    m_errorString = insertFile.lastError().text();
+                    m_database.rollback();
+                    sqlite.close();
+                    sqlite = QSqlDatabase();
+                    QSqlDatabase::removeDatabase(sqliteName);
+                    return false;
+                }
+                insertFile.finish();
+            }
+        }
+
+        QSqlQuery readAlbums(sqlite);
+        if (readAlbums.exec(QStringLiteral("SELECT id, name, rule_json FROM albums"))) {
+            QSqlQuery insertAlbum(m_database);
+            insertAlbum.prepare(QStringLiteral(
+                "INSERT INTO albums(id, name, rule_json) VALUES(?, ?, ?) ON CONFLICT (id) DO NOTHING"));
+            while (readAlbums.next()) {
+                insertAlbum.addBindValue(readAlbums.value(0));
+                insertAlbum.addBindValue(readAlbums.value(1));
+                insertAlbum.addBindValue(readAlbums.value(2));
+                if (!insertAlbum.exec()) {
+                    m_errorString = insertAlbum.lastError().text();
+                    m_database.rollback();
+                    sqlite.close();
+                    sqlite = QSqlDatabase();
+                    QSqlDatabase::removeDatabase(sqliteName);
+                    return false;
+                }
+                insertAlbum.finish();
+            }
+        }
+
+        QSqlQuery readItems(sqlite);
+        if (readItems.exec(QStringLiteral("SELECT album_id, series_key FROM album_items"))) {
+            QSqlQuery insertItem(m_database);
+            insertItem.prepare(QStringLiteral(
+                "INSERT INTO album_items(album_id, series_key) VALUES(?, ?) ON CONFLICT DO NOTHING"));
+            while (readItems.next()) {
+                insertItem.addBindValue(readItems.value(0));
+                insertItem.addBindValue(readItems.value(1));
+                if (!insertItem.exec()) {
+                    m_errorString = insertItem.lastError().text();
+                    m_database.rollback();
+                    sqlite.close();
+                    sqlite = QSqlDatabase();
+                    QSqlDatabase::removeDatabase(sqliteName);
+                    return false;
+                }
+                insertItem.finish();
+            }
+        }
+
+        if (!m_database.commit()) {
+            m_errorString = m_database.lastError().text();
+            sqlite.close();
+            sqlite = QSqlDatabase();
+            QSqlDatabase::removeDatabase(sqliteName);
+            return false;
+        }
+
+        QSqlQuery resetIds(m_database);
+        resetIds.exec(QStringLiteral(
+            "SELECT setval(pg_get_serial_sequence('albums', 'id'), COALESCE((SELECT MAX(id) FROM albums), 1), true)"));
+        migrated = true;
+        sqlite.close();
     }
-
-    if (!query.exec(QStringLiteral(R"(
-        CREATE TABLE IF NOT EXISTS albums(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            rule_json TEXT
-        )
-    )"))) {
-        m_errorString = query.lastError().text();
-        return false;
-    }
-
-    if (!query.exec(QStringLiteral(R"(
-        CREATE TABLE IF NOT EXISTS album_items(
-            album_id INTEGER NOT NULL,
-            series_key TEXT NOT NULL,
-            PRIMARY KEY(album_id, series_key)
-        )
-    )"))) {
-        m_errorString = query.lastError().text();
-        return false;
-    }
-
+    QSqlDatabase::removeDatabase(sqliteName);
+    Q_UNUSED(migrated);
     return true;
 }

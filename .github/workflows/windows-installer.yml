@@ -19,6 +19,7 @@ env:
   QT_VERSION: "6.8.2"          # LTS; adjust to match dev env if needed
   VTK_VERSION: "9.5.0"
   GDCM_VERSION: "3.0.24"
+  PG_VERSION: "18.7-4"
   INSTALLER_VERSION: ${{ github.event.inputs.version || '0.1.0' }}
 
 jobs:
@@ -99,6 +100,13 @@ jobs:
             -DGDCM_USE_SYSTEM_ZLIB=ON -DGDCM_USE_SYSTEM_OPENSSL=OFF
           cmake --build C:\gdcm-build --config Release --target install --parallel
 
+      # ------------------------------------------------------ PostgreSQL ---
+      - name: Download PostgreSQL ${{ env.PG_VERSION }} Windows binaries
+        shell: pwsh
+        run: |
+          curl.exe -sSfL --retry 3 -o C:\pg.zip "https://get.enterprisedb.com/postgresql/postgresql-${{ env.PG_VERSION }}-windows-x64-binaries.zip"
+          Expand-Archive C:\pg.zip -DestinationPath C:\deps\pgsql
+
       # -------------------------------------------------------- Radiova ----
       - name: Build Radiova
         shell: pwsh
@@ -119,6 +127,7 @@ jobs:
             -BuildDir radiova\build-win `
             -VtkBin C:\deps\vtk\bin `
             -GdcmBin C:\deps\gdcm\bin `
+            -PgDir C:\deps\pgsql\pgsql `
             -QtBin "$qtDir\bin"
 
       # ------------------------------------------------------------ NSIS ---

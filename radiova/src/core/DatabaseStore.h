@@ -24,15 +24,16 @@ public:
     ~DatabaseStore();
 
     bool open();
-    // Close the current database and open the sqlite file at databasePath,
-    // creating it (and the schema) if needed. Used to switch database roots.
+    // Close the current catalog and open the PostgreSQL database for this root.
+    // databasePath is still the catalog marker under the database root folder,
+    // so switching roots and the existing callers keep the same path.
     bool openAt(const QString &databasePath);
     bool isOpen() const;
     QVector<StudyRecord> loadSeries();
     bool saveSeries(const QVector<StudyRecord> &records);
     QString errorString() const;
     QString databasePath() const;
-    // Directory containing the sqlite file — the "database root folder".
+    // Directory containing the catalog marker — the "database root folder".
     QString rootDirectory() const;
     // <root>/Radiova — folder where imported files are copied into per-series subdirs.
     QString dataDirectory() const;
@@ -57,6 +58,10 @@ public:
 
 private:
     bool createSchema();
+    bool ensureServer();
+    bool ensureCatalogDatabase(const QString &databaseName);
+    bool migrateSqliteIfNeeded();
+    QString catalogDatabaseName() const;
 
     QString m_connectionName;
     QSqlDatabase m_database;

@@ -2,6 +2,7 @@
 
 #include "../core/RoiStore.h"
 
+#include <QColor>
 #include <QImage>
 #include <QPair>
 #include <QPoint>
@@ -15,6 +16,7 @@
 #include <functional>
 
 class QContextMenuEvent;
+class QEnterEvent;
 class QLineEdit;
 class QPainter;
 class QToolButton;
@@ -198,6 +200,7 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
@@ -209,6 +212,9 @@ private:
         QPointF start;
         QPointF end;
         int slice = 0;
+        QPointF labelOffset = QPointF(9, -22);
+        bool labelMoved = false;
+        QColor color;
     };
 
     enum class AnnotationType { Angle, Rectangle, Oval, Text, Arrow, Polygon, Brush, Point, OpenPolygon, DynamicAngle, PerpendicularAxis, Pencil, TTGT, LayerRoi, Cobb };
@@ -259,7 +265,10 @@ private:
     void commitTextEditor();
     bool eventFilter(QObject *watched, QEvent *event) override;
     int labelAt(const QPointF &viewPos) const;
+    int measurementLabelAt(const QPointF &viewPos) const;
     QRectF labelRectFor(const Annotation &annotation, const QFontMetrics &metrics) const;
+    QRectF measurementLabelRect(const MeasurementLine &line, const QFontMetrics &metrics) const;
+    QFont roiLabelFont() const;
     void appendMeasurement(const MeasurementLine &line);
     void appendAnnotation(const Annotation &annotation);
     bool roisVisible() const;
@@ -340,6 +349,7 @@ private:
     int m_textEditorIndex = -1;
     bool m_textEditorCancelled = false;
     int m_labelDragIndex = -1;
+    bool m_labelDragMeasurement = false;
     QPointF m_labelDragStart;
     QPointF m_labelDragOrigin;
     bool m_drawingAnnotation = false;

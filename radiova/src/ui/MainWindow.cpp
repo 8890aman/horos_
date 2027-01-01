@@ -14,6 +14,7 @@
 #include "../net/AutoQuery.h"
 #include "../net/DicomListener.h"
 #include "../net/DicomSender.h"
+#include "../net/ActivityCenter.h"
 #include "../net/PacsNodes.h"
 #include "../net/RoutingRules.h"
 #include "../net/TransferLog.h"
@@ -59,6 +60,9 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDateTimeEdit>
+#include <QEventLoop>
+#include <QFutureWatcher>
+#include <QtConcurrent>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -66,6 +70,7 @@
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -79,12 +84,17 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QCloseEvent>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QSystemTrayIcon>
 #include <QLocale>
 #include <QLineEdit>
 #include <QListView>
 #include <QListWidget>
+#include <QProgressBar>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -567,7 +577,7 @@ MainWindow::MainWindow(QWidget *parent)
         updateLocalDatabaseSource();
 
         m_records = m_database.loadSeries();
-        bool backfilledMetadata = false;
+        QVector<StudyRecord> backfilled;
         for (StudyRecord &record : m_records) {
             if (!record.filePaths.isEmpty()
                 && (record.studyTime.isEmpty() || record.seriesNumber.isEmpty()
@@ -598,17 +608,19 @@ MainWindow::MainWindow(QWidget *parent)
                         record.seriesDate = metadata.seriesDate;
                     if (record.seriesTime.isEmpty())
                         record.seriesTime = metadata.seriesTime;
-                    backfilledMetadata = true;
+                    backfilled << record;
                 }
             }
             if (record.dateAdded.isEmpty() && !record.filePaths.isEmpty()) {
                 const QFileInfo info(record.filePaths.first());
-                if (info.exists())
+                if (info.exists()) {
                     record.dateAdded = info.lastModified().toString(Qt::ISODate);
+                    backfilled << record;
+                }
             }
         }
-        if (backfilledMetadata)
-            m_database.saveSeries(m_records);
+        if (!backfilled.isEmpty())
+            m_database.saveSeries(backfilled);
         populateTable();
         refreshAlbumsList();
         statusBar()->showMessage(QStringLiteral("Local Database — %1 series").arg(m_records.size()));
@@ -633,28 +645,13 @@ MainWindow::MainWindow(QWidget *parent)
         box->show();
     });
 
+    setupBackgroundStay();
     startDicomListener();
     if (m_listener)
         RoutingRules::instance().setCallingAeTitle(m_listener->settings().aeTitle);
-    if (PacsNodes::instance().locationSettings().restartAutoQuery) {
-        const QSettings autoSettings;
-        const QString nodeName = autoSettings.value(QStringLiteral("autoquery/node")).toString();
-        const PacsNode node = PacsNodes::instance().node(nodeName);
-        if (!node.name.isEmpty()) {
-            if (!m_autoQuery)
-                m_autoQuery = new AutoQuery(this);
-            AutoQuery::Options options;
-            const QString calling = m_listener ? m_listener->settings().aeTitle : QStringLiteral("RADIOVA");
-            options.node = node.toDicomNode(calling);
-            options.filter.modality = autoSettings.value(QStringLiteral("autoquery/modality")).toString();
-            options.filter.studyDate = autoSettings.value(QStringLiteral("autoquery/today"), true).toBool()
-                ? QStringLiteral("today") : QString();
-            options.intervalSeconds = autoSettings.value(QStringLiteral("autoquery/interval"), 300).toInt();
-            options.autoRetrieve = autoSettings.value(QStringLiteral("autoquery/retrieve"), true).toBool();
-            options.moveDestinationAeTitle = calling;
-            m_autoQuery->start(options);
-        }
-    }
+    if (PacsNodes::instance().locationSettings().restartAutoQuery
+        || QSettings().value(QStringLiteral("autoquery/running"), false).toBool())
+        startSavedAutoQuery();
 }
 
 void MainWindow::buildUi()
@@ -667,6 +664,8 @@ void MainWindow::buildUi()
     m_studyTable->setObjectName(QStringLiteral("studyOutline"));
     m_studyTable->setColumnCount(horosColumnTitles().size());
     m_studyTable->setHeaderLabels(horosColumnTitles());
+    m_studyTable->header()->setVisible(true);
+    m_studyTable->header()->setMinimumHeight(22);
     m_studyTable->header()->setDefaultSectionSize(86);
     m_studyTable->header()->setSectionResizeMode(QHeaderView::Interactive);
     m_studyTable->header()->setSectionResizeMode(0, QHeaderView::Interactive);
@@ -778,7 +777,7 @@ void MainWindow::buildUi()
     m_pacsNodesItem->setIcon(0, QIcon(QStringLiteral(":/icons/QueryRetrieve.png")));
     refreshPacsSources();
     connect(&PacsNodes::instance(), &PacsNodes::nodesChanged, this, &MainWindow::refreshPacsSources);
-    m_sourcesTree->expandAll();
+    m_sourcesTree->collapseAll();
     sourcesBoxLayout->addWidget(m_sourcesTree, 1);
     sourcesSplit->addWidget(sourcesBox);
 
@@ -786,19 +785,24 @@ void MainWindow::buildUi()
     auto *activityBoxLayout = new QVBoxLayout(activityBox);
     activityBoxLayout->setContentsMargins(0, 0, 0, 0);
     activityBoxLayout->setSpacing(0);
-    auto *activityHeader = new QLabel(QStringLiteral("Activity"), activityBox);
-    activityHeader->setObjectName(QStringLiteral("sourceHeader"));
-    activityHeader->setAlignment(Qt::AlignCenter);
-    activityBoxLayout->addWidget(activityHeader);
-    auto *activityList = new QListWidget(activityBox);
-    activityList->setObjectName(QStringLiteral("sourceList"));
-    activityList->setMinimumHeight(0);
-    activityList->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
-    auto *idleActivity = new QListWidgetItem(QStringLiteral("No activity"), activityList);
-    idleActivity->setFlags(Qt::NoItemFlags);
-    idleActivity->setForeground(QBrush(QColor(110, 110, 110)));
-    activityBoxLayout->addWidget(activityList, 1);
-    activityBox->setMinimumHeight(72);
+    m_activityHeader = new QLabel(QStringLiteral("⚙  Activity"), activityBox);
+    m_activityHeader->setObjectName(QStringLiteral("activityHeader"));
+    m_activityHeader->setAlignment(Qt::AlignCenter);
+    activityBoxLayout->addWidget(m_activityHeader);
+    m_activityList = new QListWidget(activityBox);
+    m_activityList->setObjectName(QStringLiteral("activityList"));
+    m_activityList->setMinimumHeight(64);
+    m_activityList->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+    m_activityList->setSelectionMode(QAbstractItemView::NoSelection);
+    m_activityList->setUniformItemSizes(false);
+    activityBoxLayout->addWidget(m_activityList, 1);
+    connect(&ActivityCenter::instance(), &ActivityCenter::changed, this, &MainWindow::refreshActivity, Qt::QueuedConnection);
+    m_activityClock = new QTimer(this);
+    m_activityClock->setInterval(1000);
+    connect(m_activityClock, &QTimer::timeout, this, &MainWindow::refreshActivity);
+    m_activityClock->start();
+    refreshActivity();
+    activityBox->setMinimumHeight(120);
     sourcesSplit->addWidget(activityBox);
     sourcesSplit->setStretchFactor(0, 1);
     sourcesSplit->setStretchFactor(1, 0);
@@ -937,8 +941,21 @@ void MainWindow::buildUi()
         QToolButton:disabled { color: #909090; }
         QToolButton::menu-button { border: 0; border-left: 1px solid #c4c4c4; background: #e6e6e6; width: 12px; }
         QToolBar QLineEdit, QToolBar QComboBox { background: white; color: #1a1a1a; border: 1px solid #b7b7b7; border-radius: 3px; padding: 1px 6px; min-height: 18px; selection-background-color: #2f66c4; font-size: 11px; }
+        QComboBox QAbstractItemView { background: #ffffff; color: #1a1a1a; border: 1px solid #8d8d8d; selection-background-color: #2f66c4; selection-color: #ffffff; outline: 0; font-size: 12px; }
+        QComboBox QAbstractItemView::item { min-height: 20px; padding: 2px 8px; color: #1a1a1a; }
+        QComboBox QAbstractItemView::item:selected { background: #2f66c4; color: #ffffff; }
         QWidget#sourcesPanel { background: #ececec; }
         QLabel#sourceHeader { background: #dcdcdc; border-top: 1px solid #c8c8c8; border-bottom: 1px solid #c8c8c8; color: #3a3a3a; padding: 3px 8px; font-size: 11px; font-weight: 600; }
+        QLabel#activityHeader { background: #f4f4f4; border-top: 1px solid #c8c8c8; border-bottom: 1px solid #d8d8d8; color: #2a2a2a; padding: 4px 8px; font-size: 11px; font-weight: 600; }
+        QListWidget#activityList { background: #ffffff; border: 0; color: #222222; font-size: 11px; outline: 0; }
+        QListWidget#activityList::item { border-bottom: 1px solid #ececec; padding: 0; }
+        QLabel#activityIdle { color: #6d6d6d; font-size: 11px; padding: 10px 8px; }
+        QLabel#activityTitle { color: #1f1f1f; font-size: 11px; }
+        QLabel#activityTitle[finished="true"] { color: #2e7d32; }
+        QLabel#activityDetail { color: #5a5a5a; font-size: 10px; }
+        QLabel#activityMeta { color: #6a6a6a; font-size: 10px; }
+        QProgressBar#activityBar { background: #e4e4e4; border: 0; border-radius: 3px; text-align: center; color: #1a1a1a; font-size: 9px; min-height: 12px; max-height: 12px; }
+        QProgressBar#activityBar::chunk { background: #2f66c4; border-radius: 3px; }
         QWidget#databaseBottomBar { background: #ececec; border-top: 1px solid #c8c8c8; }
         QLabel#databaseStatus { color: #333333; font-size: 11px; padding: 0 4px; }
         QCheckBox#databasePreviewPlay, QCheckBox#soundexCheck { font-size: 10px; color: #222222; spacing: 3px; }
@@ -961,6 +978,12 @@ void MainWindow::buildUi()
         QSplitter::handle { background: #d4d4d4; }
         QSplitter::handle:horizontal { width: 1px; }
         QSplitter::handle:vertical { height: 1px; }
+        QScrollBar:vertical { background: #f0f0f0; width: 14px; margin: 0; border: 0; }
+        QScrollBar:horizontal { background: #f0f0f0; height: 14px; margin: 0; border: 0; }
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: #b8b8b8; border-radius: 4px; min-height: 24px; min-width: 24px; }
+        QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: #9a9a9a; }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { height: 0; width: 0; background: none; border: 0; }
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: #f0f0f0; }
     )"));
 }
 
@@ -1050,6 +1073,8 @@ void MainWindow::buildMenusAndToolbar()
     m_timeIntervalCombo->insertSeparator(m_timeIntervalCombo->count());
     m_timeIntervalCombo->addItem(QStringLiteral("Custom"), 100);
     m_timeIntervalCombo->setFixedSize(100, 22);
+    m_timeIntervalCombo->setMaxVisibleItems(12);
+    m_timeIntervalCombo->view()->setMinimumWidth(120);
     toolbar->addWidget(labeledToolbarItem(toolbar, m_timeIntervalCombo, QStringLiteral("Time Interval")));
     connect(m_timeIntervalCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         const int tag = m_timeIntervalCombo->currentData().toInt();
@@ -1072,6 +1097,8 @@ void MainWindow::buildMenusAndToolbar()
                                     QStringLiteral("ES"), QStringLiteral("VL"), QStringLiteral("SR")})
         m_modalityFilterCombo->addItem(modality);
     m_modalityFilterCombo->setFixedSize(100, 22);
+    m_modalityFilterCombo->setMaxVisibleItems(24);
+    m_modalityFilterCombo->view()->setMinimumWidth(140);
     toolbar->addWidget(labeledToolbarItem(toolbar, m_modalityFilterCombo, QStringLiteral("Modality")));
     connect(m_modalityFilterCombo, &QComboBox::currentIndexChanged, this, [this](int) { applyDatabaseFilters(); });
 
@@ -1123,6 +1150,7 @@ void MainWindow::buildMenusAndToolbar()
     soundexRow->setSpacing(4);
     m_soundexCheck = new QCheckBox(QStringLiteral("Soundex"), searchView);
     m_soundexCheck->setObjectName(QStringLiteral("soundexCheck"));
+    m_soundexCheck->setMinimumHeight(16);
     m_soundexCheck->setChecked(QSettings().value(QStringLiteral("search/useSoundexForName"), false).toBool());
     soundexRow->addWidget(m_soundexCheck);
     m_searchResultsButton = new QPushButton(searchView);
@@ -1151,10 +1179,8 @@ void MainWindow::buildMenusAndToolbar()
     });
 
     QMenu *fileMenu = menuBar()->addMenu(QStringLiteral("File"));
-    fileMenu->addAction(QStringLiteral("Show Database Window"), this, [this]() {
-        raise();
-        activateWindow();
-    })->setShortcut(QKeySequence(QStringLiteral("Ctrl+D")));
+    fileMenu->addAction(QStringLiteral("Show Database Window"), this, &MainWindow::showDatabaseWindow)
+        ->setShortcut(QKeySequence(QStringLiteral("Ctrl+D")));
     fileMenu->addAction(QStringLiteral("Toggle Albums & Sources drawer"), this, [this]() {
         if (!m_drawerSplit || !m_sourcesPanel)
             return;
@@ -1217,7 +1243,7 @@ void MainWindow::buildMenusAndToolbar()
     fileMenu->addSeparator();
     QAction *quit = fileMenu->addAction(QStringLiteral("Quit Radiova"));
     quit->setShortcut(QKeySequence::Quit);
-    connect(quit, &QAction::triggered, qApp, &QApplication::quit);
+    connect(quit, &QAction::triggered, this, &MainWindow::quitRadiova);
 
     QMenu *networkMenu = menuBar()->addMenu(QStringLiteral("Network"));
     networkMenu->addAction(QStringLiteral("Export to DICOM Network Node"), this, &MainWindow::sendSelectedToPacs)
@@ -1314,6 +1340,7 @@ void MainWindow::buildMenusAndToolbar()
     viewerMenu->addAction(QStringLiteral("4D Viewer"), this, [this]() { openViewerCommand(QStringLiteral("fourD")); });
     viewerMenu->addAction(QStringLiteral("Calcium Scoring"), this, [this]() { openViewerCommand(QStringLiteral("calcium")); });
     viewerMenu->addAction(QStringLiteral("PET/CT Orthogonal Viewer"), this, [this]() { openViewerCommand(QStringLiteral("petct")); });
+    viewerMenu->addAction(QStringLiteral("Fuse/De-Fuse PET/SPECT - CT"), this, [this]() { openViewerCommand(QStringLiteral("fusion")); });
 
     QMenu *threeDMenu = menuBar()->addMenu(QStringLiteral("3D Viewer"));
     threeDMenu->addAction(QStringLiteral("3D MPR"), this, [this]() { openSelectedMprMode(int(MprWindow::Mode::Volume)); });
@@ -1547,55 +1574,133 @@ void MainWindow::importFolder()
         importByUser({folder});
 }
 
-void MainWindow::scanAndPopulate(const QStringList &paths)
+void MainWindow::scanAndPopulate(const QStringList &paths, bool routeNewFiles)
 {
-    QProgressDialog progress(QStringLiteral("Scanning DICOM files…"), QString(), 0, 100, this);
-    progress.setWindowTitle(QStringLiteral("Radiova import"));
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setMinimumDuration(250);
-    progress.setValue(0);
+    if (m_scanRunning) {
+        m_pendingScanPaths << paths;
+        m_pendingScanRoute = m_pendingScanRoute || routeNewFiles;
+        return;
+    }
+    m_scanRunning = true;
+    ViewerWindow *frontViewer = nullptr;
+    for (ViewerWindow *viewer : ViewerWindow::displayedViewers()) {
+        if (viewer && viewer->isVisible() && (!frontViewer || viewer->isActiveWindow()))
+            frontViewer = viewer;
+    }
+    const bool keepViewerInFront = frontViewer != nullptr;
+    auto restoreViewer = [frontViewer, keepViewerInFront]() {
+        if (!keepViewerInFront || !frontViewer || !frontViewer->isVisible())
+            return;
+        frontViewer->raise();
+        frontViewer->activateWindow();
+    };
 
-    QVector<StudyRecord> scanned = DicomScanner::scanPaths(paths, [&progress](int scanned, int total, const QString &) {
-        if (total > 0)
-            progress.setValue(static_cast<int>((scanned * 100.0) / total));
-        QApplication::processEvents();
+    const QString importActivity = ActivityCenter::instance().begin(QStringLiteral("Scanning DICOM images"));
+    ActivityCenter::instance().setDetail(importActivity, QStringLiteral("Reading files"));
+
+    QSet<QString> knownFiles;
+    for (const StudyRecord &record : std::as_const(m_records)) {
+        for (const QString &path : record.filePaths)
+            knownFiles.insert(path);
+    }
+
+    // Scan and copy off the GUI thread. A study of a few hundred images
+    // otherwise blocks the window long enough for Windows to mark it not responding.
+    const bool copyIntoDatabase = m_copyOnImportAction && m_copyOnImportAction->isChecked() && m_database.isOpen();
+    const QString dataDir = copyIntoDatabase ? m_database.dataDirectory() : QString();
+    QFuture<QVector<StudyRecord>> future = QtConcurrent::run([paths, copyIntoDatabase, dataDir, importActivity]() {
+        QVector<StudyRecord> records = DicomScanner::scanPaths(paths, [importActivity](int scanned, int total, const QString &) {
+            if (total > 0)
+                ActivityCenter::instance().setProgress(importActivity, scanned, total);
+        });
+        if (copyIntoDatabase) {
+            ActivityCenter::instance().setDetail(importActivity, QStringLiteral("Copying into the database"));
+            int totalFiles = 0;
+            for (const StudyRecord &record : records)
+                totalFiles += record.filePaths.size();
+            int copied = 0;
+            for (StudyRecord &record : records) {
+                copyRecordIntoDatabase(record, dataDir);
+                copied += record.filePaths.size();
+                ActivityCenter::instance().setProgress(importActivity, copied, qMax(1, totalFiles));
+            }
+        }
+        return records;
     });
-    progress.close();
+    QFutureWatcher<QVector<StudyRecord>> watcher;
+    QEventLoop loop;
+    QObject::connect(&watcher, &QFutureWatcher<QVector<StudyRecord>>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(future);
+    if (!future.isFinished())
+        loop.exec();
+    QVector<StudyRecord> scanned = future.result();
+    restoreViewer();
+
+    auto finishScan = [this]() {
+        m_scanRunning = false;
+        if (m_pendingScanPaths.isEmpty())
+            return;
+        const QStringList pending = m_pendingScanPaths;
+        const bool routePending = m_pendingScanRoute;
+        m_pendingScanPaths.clear();
+        m_pendingScanRoute = false;
+        scanAndPopulate(pending, routePending);
+    };
 
     if (scanned.isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("No DICOM series found"), QStringLiteral("Radiova did not find readable DICOM image series in the selected input."));
+        ActivityCenter::instance().end(importActivity);
+        if (keepViewerInFront)
+            statusBar()->showMessage(QStringLiteral("Radiova did not find readable DICOM image series in the selected input."), 6000);
+        else
+            QMessageBox::information(this, QStringLiteral("No DICOM series found"), QStringLiteral("Radiova did not find readable DICOM image series in the selected input."));
+        restoreViewer();
+        finishScan();
         return;
     }
 
-    // Optionally consolidate imported files into <db root>/Radiova/<seriesUID>/
-    if (m_copyOnImportAction && m_copyOnImportAction->isChecked() && m_database.isOpen()) {
-        const QString dataDir = m_database.dataDirectory();
-        int copied = 0;
-        for (StudyRecord &record : scanned) {
-            if (copyRecordIntoDatabase(record, dataDir))
-                ++copied;
-        }
-        if (copied > 0)
-            statusBar()->showMessage(QStringLiteral("Copied %1 series into %2").arg(copied).arg(dataDir), 6000);
-    }
+    if (copyIntoDatabase)
+        statusBar()->showMessage(QStringLiteral("Copied %1 series into %2").arg(scanned.size()).arg(dataDir), 6000);
 
+    QVector<StudyRecord> dirty;
     for (const StudyRecord &record : scanned) {
         const auto existing = std::find_if(m_records.begin(), m_records.end(), [&record](const StudyRecord &candidate) {
             return candidate.seriesKey == record.seriesKey;
         });
-        if (existing == m_records.end())
+        if (existing == m_records.end()) {
             m_records << record;
-        else
+            dirty << record;
+        } else {
             existing->filePaths = mergeSeriesFiles(
                 existing->filePaths, record.filePaths,
                 QSettings().value(QStringLiteral("listener/replaceExisting"), false).toBool());
+            dirty << *existing;
+        }
     }
 
-    if (m_database.isOpen() && !m_database.saveSeries(m_records))
+    ActivityCenter::instance().setDetail(importActivity, QStringLiteral("Saving the catalog"));
+    if (m_database.isOpen() && !dirty.isEmpty() && !m_database.saveSeries(dirty))
         statusBar()->showMessage(QStringLiteral("Warning: series index could not be saved: %1").arg(m_database.errorString()), 8000);
+    ActivityCenter::instance().end(importActivity);
 
     populateTable();
     statusBar()->showMessage(QStringLiteral("Imported %1 series").arg(scanned.size()), 6000);
+
+    QStringList freshFiles;
+    for (const StudyRecord &record : scanned) {
+        const auto existing = std::find_if(m_records.begin(), m_records.end(), [&record](const StudyRecord &candidate) {
+            return candidate.seriesKey == record.seriesKey;
+        });
+        const QStringList pathsNow = existing == m_records.end() ? record.filePaths : existing->filePaths;
+        for (const QString &path : pathsNow) {
+            if (!knownFiles.contains(path))
+                freshFiles << path;
+        }
+    }
+    freshFiles.removeDuplicates();
+    if (routeNewFiles && !freshFiles.isEmpty())
+        RoutingRules::instance().routeFiles(freshFiles);
+    restoreViewer();
+    finishScan();
 }
 
 void MainWindow::populateTable()
@@ -1721,6 +1826,24 @@ void MainWindow::populateTable()
     m_databaseStatus->setText(QStringLiteral("Local Database: %1 studies, %2 series")
                                   .arg(groupedRows.size())
                                   .arg(m_records.size()));
+    if (m_modalityFilterCombo) {
+        const QString current = m_modalityFilterCombo->currentText();
+        QStringList extra;
+        for (const StudyRecord &record : std::as_const(m_records)) {
+            const QString modality = record.modality.trimmed().toUpper();
+            if (modality.isEmpty() || m_modalityFilterCombo->findText(modality) >= 0 || extra.contains(modality))
+                continue;
+            extra << modality;
+        }
+        extra.sort();
+        if (!extra.isEmpty()) {
+            const QSignalBlocker blocker(m_modalityFilterCombo);
+            m_modalityFilterCombo->addItems(extra);
+            const int index = m_modalityFilterCombo->findText(current);
+            if (index >= 0)
+                m_modalityFilterCombo->setCurrentIndex(index);
+        }
+    }
     if (m_searchField)
         filterTable(m_searchField->text());
     QTreeWidgetItem *restore = nullptr;
@@ -2238,12 +2361,15 @@ void MainWindow::editSelectedMetadata()
     for (const StudyRecord &series : relatedSeries)
         affectedKeys.insert(series.seriesKey);
 
+    QVector<StudyRecord> dirty;
     for (StudyRecord &candidate : m_records) {
-        if (affectedKeys.contains(candidate.seriesKey))
+        if (affectedKeys.contains(candidate.seriesKey)) {
             reloadRecordMetadata(candidate);
+            dirty << candidate;
+        }
     }
 
-    if (m_database.isOpen() && !m_database.saveSeries(m_records))
+    if (m_database.isOpen() && !dirty.isEmpty() && !m_database.saveSeries(dirty))
         statusBar()->showMessage(QStringLiteral("Warning: series index could not be saved: %1").arg(m_database.errorString()), 8000);
 
     const DicomTagEditor::TagEditResult result = dialog.lastResult();
@@ -2254,6 +2380,41 @@ void MainWindow::editSelectedMetadata()
             .arg(result.tagsChanged).arg(result.filesFailed), 8000);
 }
 
+void MainWindow::ensureQueryRetrieveDialog()
+{
+    if (m_queryDialog)
+        return;
+    m_queryDialog = new QueryRetrieveDialog(this, m_listener);
+    m_queryDialog->setAttribute(Qt::WA_DeleteOnClose, false);
+    connect(m_queryDialog, &QueryRetrieveDialog::studiesRetrieved, this, [this](const QString &outputDirectory) {
+        scanAndPopulate({outputDirectory});
+    });
+    connect(m_queryDialog, &QueryRetrieveDialog::queryPatientRequested, this, [this]() {
+        if (StudyRecord *record = selectedRecord())
+            m_queryDialog->setPatientFilter(record->patientName, record->patientId);
+    });
+    connect(m_queryDialog, &QueryRetrieveDialog::autoQuerySettingsRequested, this, &MainWindow::configureAutoQuery);
+    connect(m_queryDialog, &QueryRetrieveDialog::autoQueryStartRequested, this, [this]() {
+        const QSettings settings;
+        if (settings.value(QStringLiteral("autoquery/node")).toString().isEmpty()) {
+            configureAutoQuery();
+        } else {
+            startSavedAutoQuery();
+            statusBar()->showMessage(QStringLiteral("Auto Pull started"), 4000);
+        }
+        if (m_queryDialog)
+            m_queryDialog->refreshAutoPullPanel();
+    });
+    connect(m_queryDialog, &QueryRetrieveDialog::autoQueryStopRequested, this, [this]() {
+        ensureAutoQuery();
+        m_autoQuery->stop();
+        QSettings().setValue(QStringLiteral("autoquery/running"), false);
+        statusBar()->showMessage(QStringLiteral("Auto Pull stopped"), 4000);
+        if (m_queryDialog)
+            m_queryDialog->refreshAutoPullPanel();
+    });
+}
+
 void MainWindow::showQueryRetrieve()
 {
     showQueryRetrieveForNode(QString());
@@ -2261,24 +2422,197 @@ void MainWindow::showQueryRetrieve()
 
 void MainWindow::showQueryRetrieveForPatient()
 {
-    QueryRetrieveDialog dialog(this, m_listener);
+    ensureQueryRetrieveDialog();
     if (StudyRecord *record = selectedRecord())
-        dialog.setPatientFilter(record->patientName, record->patientId);
-    connect(&dialog, &QueryRetrieveDialog::studiesRetrieved, this, [this](const QString &outputDirectory) {
-        scanAndPopulate({outputDirectory});
-    });
-    dialog.exec();
+        m_queryDialog->setPatientFilter(record->patientName, record->patientId);
+    m_queryDialog->show();
+    m_queryDialog->raise();
+    m_queryDialog->activateWindow();
 }
 
 void MainWindow::showQueryRetrieveForNode(const QString &nodeName)
 {
-    QueryRetrieveDialog dialog(this, m_listener);
+    ensureQueryRetrieveDialog();
     if (!nodeName.isEmpty())
-        dialog.setPreferredNode(nodeName);
-    connect(&dialog, &QueryRetrieveDialog::studiesRetrieved, this, [this](const QString &outputDirectory) {
-        scanAndPopulate({outputDirectory});
-    });
-    dialog.exec();
+        m_queryDialog->setPreferredNode(nodeName);
+    m_queryDialog->show();
+    m_queryDialog->raise();
+    m_queryDialog->activateWindow();
+}
+
+void MainWindow::refreshActivity()
+{
+    if (!m_activityList)
+        return;
+    const QVector<ActivityItem> items = ActivityCenter::instance().items();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    int running = 0;
+    for (const ActivityItem &activity : items) {
+        if (!activity.finished)
+            ++running;
+    }
+    if (m_activityHeader) {
+        m_activityHeader->setText(running > 0
+                                      ? QStringLiteral("⚙  Activity · %1 running").arg(running)
+                                      : QStringLiteral("⚙  Activity"));
+    }
+
+    auto elapsedText = [](qint64 startedMs, qint64 endedMs) {
+        if (startedMs <= 0)
+            return QString();
+        const qint64 seconds = qMax<qint64>(0, (endedMs - startedMs) / 1000);
+        const qint64 hours = seconds / 3600;
+        const qint64 minutes = (seconds % 3600) / 60;
+        const qint64 secs = seconds % 60;
+        if (hours > 0)
+            return QStringLiteral("%1:%2:%3")
+                .arg(hours)
+                .arg(minutes, 2, 10, QLatin1Char('0'))
+                .arg(secs, 2, 10, QLatin1Char('0'));
+        return QStringLiteral("%1:%2").arg(minutes).arg(secs, 2, 10, QLatin1Char('0'));
+    };
+
+    auto paintActivity = [now, elapsedText](QWidget *row, const ActivityItem &activity) {
+        if (!row)
+            return;
+        auto *title = row->findChild<QLabel *>(QStringLiteral("activityTitle"));
+        auto *detail = row->findChild<QLabel *>(QStringLiteral("activityDetail"));
+        auto *meta = row->findChild<QLabel *>(QStringLiteral("activityMeta"));
+        auto *bar = row->findChild<QProgressBar *>(QStringLiteral("activityBar"));
+        if (title) {
+            title->setText(activity.finished ? QStringLiteral("%1 — done").arg(activity.title) : activity.title);
+            title->setProperty("finished", activity.finished);
+            title->style()->unpolish(title);
+            title->style()->polish(title);
+        }
+        if (bar) {
+            if (activity.finished && activity.total > 0) {
+                bar->setRange(0, activity.total);
+                bar->setValue(activity.total);
+                bar->setTextVisible(true);
+                bar->setFormat(QStringLiteral("%p%"));
+            } else if (activity.total > 0) {
+                bar->setRange(0, activity.total);
+                bar->setValue(activity.done);
+                bar->setTextVisible(true);
+                bar->setFormat(QStringLiteral("%p%"));
+            } else {
+                bar->setRange(0, activity.finished ? 1 : 0);
+                bar->setValue(activity.finished ? 1 : 0);
+                bar->setTextVisible(false);
+            }
+        }
+        if (detail) {
+            const int remaining = activity.total > 0 ? qMax(0, activity.total - activity.done) : -1;
+            QString counts;
+            if (activity.transfer) {
+                const bool autoPull = activity.title.startsWith(QLatin1String("Auto pull"));
+                const QString pulled = autoPull ? QStringLiteral("Auto pulled") : QStringLiteral("Received");
+                if (activity.total > 0)
+                    counts = QStringLiteral("%1 %2 · Remaining %3").arg(pulled).arg(activity.done).arg(remaining);
+                else if (activity.done > 0)
+                    counts = QStringLiteral("%1 %2").arg(pulled).arg(activity.done);
+                else
+                    counts = activity.finished ? QStringLiteral("%1 %2 · Remaining 0").arg(pulled).arg(activity.done)
+                                               : QStringLiteral("Waiting for images…");
+            } else if (activity.finished) {
+                counts = activity.total > 0
+                             ? QStringLiteral("Done %1 · Remaining 0").arg(activity.done)
+                             : QStringLiteral("Finished");
+            } else if (activity.total > 0) {
+                counts = QStringLiteral("Done %1 · Remaining %2").arg(activity.done).arg(remaining);
+            } else {
+                counts = QStringLiteral("Working…");
+            }
+            if (!activity.detail.isEmpty())
+                detail->setText(QStringLiteral("%1 · %2").arg(activity.detail, counts));
+            else
+                detail->setText(counts);
+        }
+        if (meta) {
+            const qint64 ended = activity.finished && activity.finishedMs > 0 ? activity.finishedMs : now;
+            const QString elapsed = elapsedText(activity.startedMs, ended);
+            QStringList bits;
+            if (!elapsed.isEmpty())
+                bits << (activity.finished ? QStringLiteral("Took %1").arg(elapsed)
+                                           : QStringLiteral("Elapsed %1").arg(elapsed));
+            const qint64 spanMs = qMax<qint64>(1, ended - activity.startedMs);
+            if (activity.done > 0 && spanMs >= 1000) {
+                const double perSecond = activity.done * 1000.0 / double(spanMs);
+                bits << QStringLiteral("%1/s").arg(perSecond, 0, 'f', perSecond >= 10 ? 0 : 1);
+            }
+            if (activity.finished)
+                bits << QStringLiteral("Kept for 20 sec");
+            meta->setText(bits.join(QStringLiteral(" · ")));
+            meta->setVisible(!bits.isEmpty());
+        }
+    };
+
+    if (items.isEmpty()) {
+        if (m_activityList->count() == 1 && m_activityList->item(0)
+            && m_activityList->item(0)->data(Qt::UserRole).toString() == QLatin1String("idle"))
+            return;
+        m_activityList->clear();
+        auto *idle = new QLabel(QStringLiteral("No jobs running. Finished jobs stay here for 20 seconds."), m_activityList);
+        idle->setObjectName(QStringLiteral("activityIdle"));
+        idle->setAlignment(Qt::AlignCenter);
+        idle->setWordWrap(true);
+        auto *item = new QListWidgetItem(m_activityList);
+        item->setData(Qt::UserRole, QStringLiteral("idle"));
+        item->setFlags(Qt::NoItemFlags);
+        item->setSizeHint(QSize(160, 48));
+        m_activityList->setItemWidget(item, idle);
+        return;
+    }
+
+    const bool sameRows = m_activityList->count() == items.size()
+        && m_activityList->item(0)
+        && m_activityList->item(0)->data(Qt::UserRole).toString() != QLatin1String("idle");
+    if (sameRows) {
+        bool match = true;
+        for (int i = 0; i < items.size(); ++i) {
+            if (m_activityList->item(i)->data(Qt::UserRole).toString() != items[i].id) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            for (int i = 0; i < items.size(); ++i)
+                paintActivity(m_activityList->itemWidget(m_activityList->item(i)), items[i]);
+            return;
+        }
+    }
+
+    m_activityList->clear();
+    for (const ActivityItem &activity : items) {
+        auto *row = new QWidget(m_activityList);
+        row->setObjectName(QStringLiteral("activityRow"));
+        auto *layout = new QVBoxLayout(row);
+        layout->setContentsMargins(8, 6, 8, 6);
+        layout->setSpacing(3);
+        auto *title = new QLabel(row);
+        title->setObjectName(QStringLiteral("activityTitle"));
+        title->setWordWrap(true);
+        auto *bar = new QProgressBar(row);
+        bar->setObjectName(QStringLiteral("activityBar"));
+        bar->setTextVisible(true);
+        auto *detail = new QLabel(row);
+        detail->setObjectName(QStringLiteral("activityDetail"));
+        detail->setWordWrap(true);
+        auto *meta = new QLabel(row);
+        meta->setObjectName(QStringLiteral("activityMeta"));
+        meta->setWordWrap(true);
+        layout->addWidget(title);
+        layout->addWidget(bar);
+        layout->addWidget(detail);
+        layout->addWidget(meta);
+        paintActivity(row, activity);
+        auto *item = new QListWidgetItem(m_activityList);
+        item->setData(Qt::UserRole, activity.id);
+        item->setSizeHint(QSize(160, 86));
+        item->setFlags(Qt::NoItemFlags);
+        m_activityList->setItemWidget(item, row);
+    }
 }
 
 void MainWindow::showEvent(QShowEvent *event)
@@ -2286,6 +2620,85 @@ void MainWindow::showEvent(QShowEvent *event)
     QMainWindow::showEvent(event);
     fitAlbumsDrawer();
     fitDatabaseThumbnails();
+}
+
+void MainWindow::showDatabaseWindow()
+{
+    if (isMinimized())
+        showMaximized();
+    else
+        show();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::quitRadiova()
+{
+    m_quitting = true;
+    if (m_tray)
+        m_tray->hide();
+    qApp->quit();
+}
+
+bool MainWindow::listenForOtherLaunches()
+{
+    if (!m_launchServer)
+        m_launchServer = new QLocalServer(this);
+    QLocalServer::removeServer(QStringLiteral("radiova-local"));
+    if (!m_launchServer->listen(QStringLiteral("radiova-local")))
+        return false;
+    connect(m_launchServer, &QLocalServer::newConnection, this, [this]() {
+        while (QLocalSocket *socket = m_launchServer->nextPendingConnection()) {
+            socket->waitForReadyRead(300);
+            const QStringList lines = QString::fromUtf8(socket->readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            socket->deleteLater();
+            showDatabaseWindow();
+            QStringList paths;
+            for (int i = 1; i < lines.size(); ++i)
+                paths << lines.at(i);
+            if (!paths.isEmpty())
+                importPaths(paths);
+        }
+    });
+    return true;
+}
+
+void MainWindow::setupBackgroundStay()
+{
+    if (m_tray || !QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    m_tray = new QSystemTrayIcon(windowIcon().isNull() ? QIcon(QStringLiteral(":/branding/radiova-icon.png")) : windowIcon(), this);
+    m_tray->setToolTip(QStringLiteral("Radiova"));
+    auto *menu = new QMenu(this);
+    menu->addAction(QStringLiteral("Show Database Window"), this, &MainWindow::showDatabaseWindow);
+    menu->addAction(QStringLiteral("Quit Radiova"), this, &MainWindow::quitRadiova);
+    m_tray->setContextMenu(menu);
+    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+            showDatabaseWindow();
+    });
+    m_tray->show();
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (m_quitting) {
+        QMainWindow::closeEvent(event);
+        return;
+    }
+    // Hide instead of quitting so the listener and timed retrieval keep running.
+    event->ignore();
+    hide();
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && isMinimized()) {
+        // Minimizing leaves the process running. Timed retrieval stays on its own thread.
+        if (m_autoQuery && m_autoQuery->isRunning())
+            statusBar()->showMessage(QStringLiteral("Auto Query continues in the background"), 4000);
+    }
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
@@ -2306,7 +2719,7 @@ void MainWindow::fitAlbumsDrawer()
     const int total = m_albumsSplit->height();
     const int handles = m_albumsSplit->handleWidth() * 2;
     const QList<int> current = m_albumsSplit->sizes();
-    int activity = 108;
+    int activity = 148;
     int sources = 0;
     if (m_drawerUserSized && current.size() == 3) {
         sources = current.at(1);
@@ -2328,7 +2741,7 @@ void MainWindow::fitAlbumsDrawer()
         sources = std::clamp(sources, 120, 240);
     }
 
-    activity = std::clamp(activity, 80, 160);
+    activity = std::clamp(activity, 168, 280);
     sources = std::clamp(sources, 96, std::max(96, total - activity - handles - 140));
     const int albums = std::max(140, total - sources - activity - handles);
     m_albumsSplit->setSizes({albums, sources, activity});
@@ -2338,6 +2751,7 @@ void MainWindow::refreshPacsSources()
 {
     if (!m_pacsNodesItem)
         return;
+    const bool expanded = m_pacsNodesItem->isExpanded();
     while (m_pacsNodesItem->childCount() > 0)
         delete m_pacsNodesItem->takeChild(0);
     const QVector<PacsNode> nodes = PacsNodes::instance().nodes();
@@ -2352,7 +2766,7 @@ void MainWindow::refreshPacsSources()
                 item->setForeground(0, QBrush(QColor(140, 140, 140)));
         }
     }
-    m_pacsNodesItem->setExpanded(true);
+    m_pacsNodesItem->setExpanded(expanded);
     fitAlbumsDrawer();
 }
 
@@ -2363,7 +2777,86 @@ void MainWindow::refreshAutoQuery()
         statusBar()->showMessage(QStringLiteral("Auto Query / Retrieve refresh"), 4000);
         return;
     }
+    if (QSettings().value(QStringLiteral("autoquery/running"), false).toBool()
+        || !QSettings().value(QStringLiteral("autoquery/node")).toString().isEmpty()) {
+        startSavedAutoQuery();
+        if (m_autoQuery && m_autoQuery->isRunning()) {
+            statusBar()->showMessage(QStringLiteral("Auto Query / Retrieve refresh"), 4000);
+            return;
+        }
+    }
     configureAutoQuery();
+}
+
+void MainWindow::ensureAutoQuery()
+{
+    if (!m_autoQuery)
+        m_autoQuery = new AutoQuery(this);
+    if (m_autoQueryWired)
+        return;
+    m_autoQueryWired = true;
+    connect(m_autoQuery, &AutoQuery::pollFinished, this, [this](int total, int newCount) {
+        statusBar()->showMessage(QStringLiteral("Auto Q/R: %1 studies on PACS, %2 new").arg(total).arg(newCount), 5000);
+    });
+    connect(m_autoQuery, &AutoQuery::pullStarted, this, [this](int studies, bool usesListener) {
+        if (!m_autoPullActivity.isEmpty())
+            ActivityCenter::instance().end(m_autoPullActivity);
+        m_autoPullActivity = ActivityCenter::instance().begin(
+            QStringLiteral("Auto pull %1").arg(studies == 1 ? QStringLiteral("1 study") : QStringLiteral("%1 studies").arg(studies)),
+            true);
+        ActivityCenter::instance().setDetail(m_autoPullActivity,
+            usesListener ? QStringLiteral("Waiting for the PACS to send")
+                         : QStringLiteral("Pulling studies"));
+        if (usesListener)
+            ActivityCenter::instance().watchIncoming(m_autoPullActivity, false);
+    });
+    connect(m_autoQuery, &AutoQuery::pullProgress, this, [this](int received, int remaining) {
+        if (m_autoPullActivity.isEmpty())
+            return;
+        ActivityCenter::instance().setCounts(m_autoPullActivity, qMax(0, received), remaining);
+    });
+    connect(m_autoQuery, &AutoQuery::studyRetrieveFinished, this, [this](const QString &, bool success, const QString &message) {
+        TransferLog::instance().log(success ? QStringLiteral("info") : QStringLiteral("error"),
+                                    message.isEmpty() ? QStringLiteral("Auto pull") : message,
+                                    QStringLiteral("Auto pull"), QString(), success ? QStringLiteral("done") : QStringLiteral("failed"));
+        if (success && m_listener)
+            scanAndPopulate({m_listener->inboxDir()});
+    });
+    connect(m_autoQuery, &AutoQuery::pullFinished, this, [this]() {
+        if (m_autoPullActivity.isEmpty())
+            return;
+        ActivityCenter::instance().clearIncoming(m_autoPullActivity);
+        ActivityCenter::instance().end(m_autoPullActivity);
+        m_autoPullActivity.clear();
+    });
+    connect(m_autoQuery, &AutoQuery::errorOccurred, this, [this](const QString &message) {
+        TransferLog::instance().error(message, QStringLiteral("Auto Q/R"));
+        statusBar()->showMessage(QStringLiteral("Auto Q/R: %1").arg(message), 6000);
+    });
+}
+
+void MainWindow::startSavedAutoQuery()
+{
+    const QSettings autoSettings;
+    const QString nodeName = autoSettings.value(QStringLiteral("autoquery/node")).toString();
+    const PacsNode node = PacsNodes::instance().node(nodeName);
+    if (node.name.isEmpty())
+        return;
+    ensureAutoQuery();
+    AutoQuery::Options options;
+    const QString calling = m_listener ? m_listener->settings().aeTitle : QStringLiteral("RADIOVA");
+    options.pacs = node;
+    options.node = node.toDicomNode(calling);
+    options.filter.modality = autoSettings.value(QStringLiteral("autoquery/modality")).toString();
+    options.filter.studyDate = autoSettings.value(QStringLiteral("autoquery/today"), true).toBool()
+        ? QStringLiteral("today") : QString();
+    options.intervalSeconds = autoSettings.value(QStringLiteral("autoquery/interval"), 300).toInt();
+    options.autoRetrieve = autoSettings.value(QStringLiteral("autoquery/retrieve"), true).toBool();
+    options.moveDestinationAeTitle = calling;
+    options.listenerPort = m_listener ? m_listener->settings().port : 11112;
+    options.outputDirectory = m_listener ? m_listener->inboxDir() : QString();
+    m_autoQuery->start(options);
+    QSettings().setValue(QStringLiteral("autoquery/running"), true);
 }
 
 void MainWindow::retrievePacsOnDemand()
@@ -3218,14 +3711,25 @@ void MainWindow::mergeSelectedStudies()
     QProgressDialog progress(QStringLiteral("Merging studies…"), QString(), 0, allFiles.size(), this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(250);
+    const QString mergeActivity = ActivityCenter::instance().begin(QStringLiteral("Merging studies"));
+    ActivityCenter::instance().setDetail(mergeActivity, QStringLiteral("Rewriting study tags"));
+    ActivityCenter::instance().setProgress(mergeActivity, 0, allFiles.size());
     const FileWriteResult result = writeTagsToFiles(allFiles, edits,
-        [&progress](int done, int) { progress.setValue(done); QApplication::processEvents(); });
+        [&progress, mergeActivity](int done, int total) {
+            progress.setValue(done);
+            ActivityCenter::instance().setProgress(mergeActivity, done, total);
+            QApplication::processEvents();
+        });
     progress.close();
+    ActivityCenter::instance().end(mergeActivity);
 
-    for (int index : affectedIndexes)
+    QVector<StudyRecord> dirty;
+    for (int index : affectedIndexes) {
         reloadRecordMetadata(m_records[index]);
+        dirty << m_records[index];
+    }
 
-    if (m_database.isOpen() && !m_database.saveSeries(m_records))
+    if (m_database.isOpen() && !dirty.isEmpty() && !m_database.saveSeries(dirty))
         statusBar()->showMessage(QStringLiteral("Warning: series index could not be saved: %1").arg(m_database.errorString()), 8000);
 
     populateTable();
@@ -3303,14 +3807,25 @@ void MainWindow::unifyPatientIdentity()
     QProgressDialog progress(QStringLiteral("Updating patient identity…"), QString(), 0, allFiles.size(), this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(250);
+    const QString identityActivity = ActivityCenter::instance().begin(QStringLiteral("Updating patient identity"));
+    ActivityCenter::instance().setDetail(identityActivity, QStringLiteral("Rewriting patient tags"));
+    ActivityCenter::instance().setProgress(identityActivity, 0, allFiles.size());
     const FileWriteResult result = writeTagsToFiles(allFiles, edits,
-        [&progress](int done, int) { progress.setValue(done); QApplication::processEvents(); });
+        [&progress, identityActivity](int done, int total) {
+            progress.setValue(done);
+            ActivityCenter::instance().setProgress(identityActivity, done, total);
+            QApplication::processEvents();
+        });
     progress.close();
+    ActivityCenter::instance().end(identityActivity);
 
-    for (int index : affectedIndexes)
+    QVector<StudyRecord> dirty;
+    for (int index : affectedIndexes) {
         reloadRecordMetadata(m_records[index]);
+        dirty << m_records[index];
+    }
 
-    if (m_database.isOpen() && !m_database.saveSeries(m_records))
+    if (m_database.isOpen() && !dirty.isEmpty() && !m_database.saveSeries(dirty))
         statusBar()->showMessage(QStringLiteral("Warning: series index could not be saved: %1").arg(m_database.errorString()), 8000);
 
     populateTable();
@@ -3474,10 +3989,12 @@ void MainWindow::compressSelectedStudies(bool compress)
     if (files.isEmpty())
         return;
 
-    const QString actionName = compress ? QStringLiteral("Compress (JPEG-LS)") : QStringLiteral("Decompress");
-    const auto choice = QMessageBox::question(this, actionName,
-        QStringLiteral("%1 %2 DICOM file(s) in place?\n\nOriginals are kept as .radiova-bak backups.")
-            .arg(actionName).arg(files.size()),
+    const QString actionName = compress
+        ? QStringLiteral("Compressing %1 %2").arg(files.size()).arg(files.size() == 1 ? QStringLiteral("file") : QStringLiteral("files"))
+        : QStringLiteral("Decompressing %1 %2").arg(files.size()).arg(files.size() == 1 ? QStringLiteral("file") : QStringLiteral("files"));
+    const auto choice = QMessageBox::question(this, compress ? QStringLiteral("Compress") : QStringLiteral("Decompress"),
+        QStringLiteral("%1 in place?\n\nOriginals are kept as .radiova-bak backups.")
+            .arg(actionName),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (choice != QMessageBox::Yes)
         return;
@@ -3485,11 +4002,15 @@ void MainWindow::compressSelectedStudies(bool compress)
     QProgressDialog progress(actionName + QStringLiteral("…"), QString(), 0, files.size(), this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(250);
+    const QString compressActivity = ActivityCenter::instance().begin(actionName);
+    ActivityCenter::instance().setDetail(compressActivity, QStringLiteral("Rewriting files"));
+    ActivityCenter::instance().setProgress(compressActivity, 0, files.size());
 
     int converted = 0, skipped = 0, failed = 0;
     QStringList errors;
     for (int i = 0; i < files.size(); ++i) {
         progress.setValue(i);
+        ActivityCenter::instance().setProgress(compressActivity, i, files.size());
         QApplication::processEvents();
         QString error;
         const TsResult outcome = changeFileTransferSyntax(files.at(i),
@@ -3501,7 +4022,10 @@ void MainWindow::compressSelectedStudies(bool compress)
         case TsResult::Failed:    ++failed; errors << error; break;
         }
     }
+    progress.setValue(files.size());
+    ActivityCenter::instance().setProgress(compressActivity, files.size(), files.size());
     progress.close();
+    ActivityCenter::instance().end(compressActivity);
 
     QString summary = QStringLiteral("%1: %2 converted, %3 unchanged, %4 failed.")
                           .arg(actionName).arg(converted).arg(skipped).arg(failed);
@@ -3637,7 +4161,7 @@ void MainWindow::rebuildDatabase()
     clearSourceFilter();
     populateTable();
     updateSeriesPreview();
-    scanAndPopulate({m_database.rootDirectory()});
+    scanAndPopulate({m_database.rootDirectory()}, false);
 }
 
 void MainWindow::exportDisplayedList()
@@ -3727,8 +4251,14 @@ void MainWindow::exportMovieSelected()
                                                       QStringLiteral("AVI movie (*.avi)"));
     if (path.isEmpty())
         return;
+    const QString movieActivity = ActivityCenter::instance().begin(QStringLiteral("Exporting movie"));
     BatchExporter exporter;
-    const QString error = exporter.exportMovie(*record, path, 12);
+    const QString error = exporter.exportMovie(*record, path, 12,
+        [movieActivity](int done, int total, const QString &) {
+            ActivityCenter::instance().setProgress(movieActivity, done, total);
+            QApplication::processEvents();
+        });
+    ActivityCenter::instance().end(movieActivity);
     if (!error.isEmpty())
         QMessageBox::warning(this, QStringLiteral("Movie Export"), error);
     else
@@ -3834,13 +4364,23 @@ void MainWindow::burnSelectedToMedia()
     const QString destDir = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose media output folder"));
     if (destDir.isEmpty())
         return;
-    QProgressDialog progress(QStringLiteral("Building DICOM media folder…"), QString(), 0, 0, this);
+    QProgressDialog progress(QStringLiteral("Burning..."), QString(), 0, 0, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(0);
     progress.show();
+    const QString burnActivity = ActivityCenter::instance().begin(QStringLiteral("Burning..."));
     MediaBurner burner;
-    const QString error = burner.buildMediaFolder(records, destDir);
+    const QString error = burner.buildMediaFolder(records, destDir,
+        [&progress, burnActivity](int done, int total, const QString &) {
+            if (total > 0) {
+                progress.setMaximum(total);
+                progress.setValue(done);
+                ActivityCenter::instance().setProgress(burnActivity, done, total);
+            }
+            QApplication::processEvents();
+        });
     progress.close();
+    ActivityCenter::instance().end(burnActivity);
     if (error.isEmpty()) {
         statusBar()->showMessage(QStringLiteral("Media folder written to %1").arg(destDir), 6000);
         TransferLog::instance().info(QStringLiteral("DICOMDIR media written to %1").arg(destDir));
@@ -3907,8 +4447,16 @@ void MainWindow::startDicomListener()
         statusBar()->showMessage(QStringLiteral("DICOM study received — importing…"), 5000);
         scanAndPopulate({directory});
     });
-    connect(m_listener, &DicomListener::instanceReceived, this, [](const QString &filePath) {
-        RoutingRules::instance().routeFile(filePath);
+    connect(m_listener, &DicomListener::instanceReceived, this, [this](const QString &filePath) {
+        if (ActivityCenter::instance().noteIncoming())
+            return;
+        if (m_receiveActivity.isEmpty()) {
+            m_receiveActivity = ActivityCenter::instance().begin(QStringLiteral("Receiving images"), true);
+            ActivityCenter::instance().setDetail(m_receiveActivity, QStringLiteral("Incoming from the listener"));
+            m_receiveCount = 0;
+        }
+        ++m_receiveCount;
+        ActivityCenter::instance().setCounts(m_receiveActivity, m_receiveCount, -1);
     });
     connect(m_listener, &DicomListener::errorOccurred, this, [this](const QString &message) {
         TransferLog::instance().error(message, QStringLiteral("SCP"), QStringLiteral("listener"));
@@ -3922,10 +4470,42 @@ void MainWindow::startDicomListener()
     if (!m_listener->start(&error)) {
         statusBar()->showMessage(QStringLiteral("DICOM listener failed on port %1: %2")
                                    .arg(m_listener->settings().port).arg(error), 8000);
+        QTimer::singleShot(2000, this, [this]() {
+            if (m_listener && !m_listener->isListening()
+                && QSettings().value(QStringLiteral("listener/activate"), true).toBool()) {
+                QString retryError;
+                if (m_listener->start(&retryError))
+                    statusBar()->showMessage(QStringLiteral("DICOM listener restarted on port %1")
+                                                 .arg(m_listener->settings().port), 4000);
+            }
+        });
     } else {
         TransferLog::instance().info(QStringLiteral("Storage SCP started on port %1 (AE %2)")
                                          .arg(m_listener->settings().port).arg(m_listener->settings().aeTitle));
     }
+    connect(m_listener, &DicomListener::stopped, this, [this]() {
+        if (!QSettings().value(QStringLiteral("listener/activate"), true).toBool())
+            return;
+        QTimer::singleShot(1500, this, [this]() {
+            if (!m_listener || m_listener->isListening())
+                return;
+            if (!QSettings().value(QStringLiteral("listener/activate"), true).toBool())
+                return;
+            QString error;
+            m_listener->setSettings(DicomListener::loadSettings());
+            if (m_listener->start(&error))
+                statusBar()->showMessage(QStringLiteral("DICOM listener restarted on port %1")
+                                             .arg(m_listener->settings().port), 4000);
+        });
+    });
+    connect(m_listener, &DicomListener::studyReceived, this, [this](const QString &) {
+        if (!m_receiveActivity.isEmpty()) {
+            ActivityCenter::instance().setCounts(m_receiveActivity, m_receiveCount, 0);
+            ActivityCenter::instance().end(m_receiveActivity);
+            m_receiveActivity.clear();
+            m_receiveCount = 0;
+        }
+    });
 }
 
 void MainWindow::sendSelectedToPacs()
@@ -4029,7 +4609,14 @@ void MainWindow::sendSelectedToPacs()
     if (!m_transferLog)
         m_transferLog = new TransferLogDialog(this);
     m_transferLog->trackSendJob(job);
-    connect(job, &DicomSendJob::finished, this, [this, node](const QVector<DicomSendResult> &results) {
+    const QString sendActivity = ActivityCenter::instance().begin(QStringLiteral("Sending to %1").arg(node.name), true);
+    ActivityCenter::instance().setDetail(sendActivity, QStringLiteral("Sending files"));
+    ActivityCenter::instance().setCounts(sendActivity, 0, files.size());
+    connect(job, &DicomSendJob::progress, this, [sendActivity](int sent, int total, const QString &) {
+        ActivityCenter::instance().setCounts(sendActivity, sent, qMax(0, total - sent));
+    });
+    connect(job, &DicomSendJob::finished, this, [this, node, sendActivity](const QVector<DicomSendResult> &results) {
+        ActivityCenter::instance().end(sendActivity);
         int okCount = 0;
         for (const DicomSendResult &r : results)
             okCount += r.success ? 1 : 0;
@@ -4038,7 +4625,8 @@ void MainWindow::sendSelectedToPacs()
                                      QStringLiteral("C-STORE out"), node.aeTitle);
         statusBar()->showMessage(QStringLiteral("Send to %1 finished: %2/%3 files").arg(node.name).arg(okCount).arg(results.size()), 8000);
     });
-    connect(job, &DicomSendJob::failed, this, [this, node](const QString &message) {
+    connect(job, &DicomSendJob::failed, this, [this, node, sendActivity](const QString &message) {
+        ActivityCenter::instance().end(sendActivity);
         TransferLog::instance().error(QStringLiteral("C-STORE to %1 failed: %2").arg(node.name, message),
                                       QStringLiteral("C-STORE out"), node.aeTitle);
         QMessageBox::warning(this, QStringLiteral("Send"), message);
@@ -4058,30 +4646,36 @@ void MainWindow::showTransferLog()
 
 void MainWindow::configureAutoQuery()
 {
-    if (!m_autoQuery)
-        m_autoQuery = new AutoQuery(this);
+    ensureAutoQuery();
 
     PacsNodes &nodes = PacsNodes::instance();
+    const QSettings saved;
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("Auto Query / Retrieve"));
     auto *layout = new QFormLayout(&dialog);
     auto *nodeCombo = new QComboBox(&dialog);
     for (const PacsNode &queryNode : nodes.queryNodes())
         nodeCombo->addItem(queryNode.name);
+    const QString savedNode = saved.value(QStringLiteral("autoquery/node")).toString();
+    const int savedIndex = nodeCombo->findText(savedNode);
+    if (savedIndex >= 0)
+        nodeCombo->setCurrentIndex(savedIndex);
     layout->addRow(QStringLiteral("PACS node:"), nodeCombo);
     auto *modalityEdit = new QLineEdit(&dialog);
     modalityEdit->setPlaceholderText(QStringLiteral("e.g. CT (empty = all)"));
+    modalityEdit->setText(saved.value(QStringLiteral("autoquery/modality")).toString());
     layout->addRow(QStringLiteral("Modality filter:"), modalityEdit);
     auto *dateCombo = new QComboBox(&dialog);
     dateCombo->addItems({QStringLiteral("today"), QStringLiteral("all dates")});
+    dateCombo->setCurrentIndex(saved.value(QStringLiteral("autoquery/today"), true).toBool() ? 0 : 1);
     layout->addRow(QStringLiteral("Study date:"), dateCombo);
     auto *intervalSpin = new QSpinBox(&dialog);
     intervalSpin->setRange(10, 86400);
-    intervalSpin->setValue(300);
+    intervalSpin->setValue(saved.value(QStringLiteral("autoquery/interval"), 300).toInt());
     intervalSpin->setSuffix(QStringLiteral(" s"));
     layout->addRow(QStringLiteral("Poll interval:"), intervalSpin);
     auto *retrieveCheck = new QCheckBox(QStringLiteral("Auto-retrieve new studies to this workstation"), &dialog);
-    retrieveCheck->setChecked(true);
+    retrieveCheck->setChecked(saved.value(QStringLiteral("autoquery/retrieve"), true).toBool());
     layout->addRow(retrieveCheck);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     buttons->button(QDialogButtonBox::Ok)->setText(m_autoQuery->isRunning() ? QStringLiteral("Restart") : QStringLiteral("Start"));
@@ -4091,6 +4685,9 @@ void MainWindow::configureAutoQuery()
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(stopButton, &QPushButton::clicked, &dialog, [this, &dialog]() {
         m_autoQuery->stop();
+        QSettings().setValue(QStringLiteral("autoquery/running"), false);
+        if (m_queryDialog)
+            m_queryDialog->refreshAutoPullPanel();
         dialog.reject();
     });
     if (dialog.exec() != QDialog::Accepted)
@@ -4100,40 +4697,17 @@ void MainWindow::configureAutoQuery()
         return;
     }
 
-    AutoQuery::Options options;
-    const QString calling = m_listener ? m_listener->settings().aeTitle : QStringLiteral("RADIOVA");
-    options.node = nodes.node(nodeCombo->currentText()).toDicomNode(calling);
-    options.filter.modality = modalityEdit->text().trimmed().toUpper();
-    options.filter.studyDate = dateCombo->currentIndex() == 0 ? QStringLiteral("today") : QString();
-    options.intervalSeconds = intervalSpin->value();
-    options.autoRetrieve = retrieveCheck->isChecked();
-    options.moveDestinationAeTitle = m_listener ? m_listener->settings().aeTitle : QStringLiteral("RADIOVA");
-
-    connect(m_autoQuery, &AutoQuery::pollFinished, this, [this](int total, int newCount) {
-        statusBar()->showMessage(QStringLiteral("Auto Q/R: %1 studies on PACS, %2 new").arg(total).arg(newCount), 5000);
-    }, Qt::UniqueConnection);
-    connect(m_autoQuery, &AutoQuery::studyRetrieveFinished, this, [this](const QString &uid, bool success, const QString &message) {
-        TransferLog::instance().log(success ? QStringLiteral("info") : QStringLiteral("error"),
-                                    message.isEmpty() ? QStringLiteral("C-MOVE %1").arg(uid) : message,
-                                    QStringLiteral("C-MOVE"), uid, success ? QStringLiteral("done") : QStringLiteral("failed"));
-        if (success && m_listener)
-            QTimer::singleShot(1500, this, [this]() {
-                scanAndPopulate({m_listener->inboxDir()});
-            });
-    }, Qt::UniqueConnection);
-    connect(m_autoQuery, &AutoQuery::errorOccurred, this, [this](const QString &message) {
-        TransferLog::instance().error(message, QStringLiteral("Auto Q/R"));
-        statusBar()->showMessage(QStringLiteral("Auto Q/R: %1").arg(message), 6000);
-    }, Qt::UniqueConnection);
-
     QSettings autoSettings;
     autoSettings.setValue(QStringLiteral("autoquery/node"), nodeCombo->currentText());
-    autoSettings.setValue(QStringLiteral("autoquery/modality"), options.filter.modality);
+    autoSettings.setValue(QStringLiteral("autoquery/modality"), modalityEdit->text().trimmed().toUpper());
     autoSettings.setValue(QStringLiteral("autoquery/today"), dateCombo->currentIndex() == 0);
-    autoSettings.setValue(QStringLiteral("autoquery/interval"), options.intervalSeconds);
-    autoSettings.setValue(QStringLiteral("autoquery/retrieve"), options.autoRetrieve);
-    m_autoQuery->start(options);
-    statusBar()->showMessage(QStringLiteral("Auto Q/R started — polling every %1 s").arg(options.intervalSeconds), 5000);
+    autoSettings.setValue(QStringLiteral("autoquery/interval"), intervalSpin->value());
+    autoSettings.setValue(QStringLiteral("autoquery/retrieve"), retrieveCheck->isChecked());
+    autoSettings.setValue(QStringLiteral("autoquery/running"), true);
+    startSavedAutoQuery();
+    statusBar()->showMessage(QStringLiteral("Auto Q/R started — polling every %1 s").arg(intervalSpin->value()), 5000);
+    if (m_queryDialog)
+        m_queryDialog->refreshAutoPullPanel();
 }
 
 void MainWindow::configureListener()

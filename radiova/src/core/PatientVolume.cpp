@@ -113,7 +113,8 @@ PlaneGrid PlaneGrid::ofReformat(const DicomImageReader &reader, const DicomImage
     return grid;
 }
 
-PatientVolume PatientVolume::fromReader(const DicomImageReader &reader, QString *errorMessage)
+PatientVolume PatientVolume::fromReader(const DicomImageReader &reader, QString *errorMessage,
+                                        const std::function<void(int, int)> &progress)
 {
     const auto fail = [errorMessage](const QString &text) {
         if (errorMessage)
@@ -124,7 +125,10 @@ PatientVolume PatientVolume::fromReader(const DicomImageReader &reader, QString 
     struct Slice { int index; double z; Vec3 position; };
     std::vector<Slice> slices;
     PatientVolume volume;
-    for (int i = 0; i < reader.frameCount(); ++i) {
+    const int frameCount = reader.frameCount();
+    for (int i = 0; i < frameCount; ++i) {
+        if (progress)
+            progress(i, std::max(1, frameCount * 2));
         Vec3 position, row, col;
         if (!framePlane(reader, i, position, row, col))
             return fail(QStringLiteral("This series has images without a position in the patient."));
@@ -159,7 +163,10 @@ PatientVolume PatientVolume::fromReader(const DicomImageReader &reader, QString 
     volume.m_voxels.resize(pixels * slices.size());
     std::vector<float> values;
     std::vector<double> gaps;
+    const int workTotal = std::max(1, frameCount + int(slices.size()));
     for (size_t k = 0; k < slices.size(); ++k) {
+        if (progress)
+            progress(frameCount + int(k), workTotal);
         if (!reader.frameValues(slices[k].index, values) || values.size() != pixels)
             return fail(QStringLiteral("The images of this series differ in size or cannot be read."));
         float largest = 0.0f;
@@ -181,6 +188,8 @@ PatientVolume PatientVolume::fromReader(const DicomImageReader &reader, QString 
     std::nth_element(gaps.begin(), gaps.begin() + gaps.size() / 2, gaps.end());
     // Do not invent anatomy across a missing block of slices.
     volume.m_gapLimit = gaps[gaps.size() / 2] * 3.0;
+    if (progress)
+        progress(workTotal, workTotal);
     return volume;
 }
 

@@ -1029,6 +1029,7 @@ QWidget *PreferencesDialog::buildAutoroutingPage()
         auto *comments = new QLineEdit(&form);
         formLayout->addRow(QStringLiteral("Name:"), name);
         formLayout->addRow(QStringLiteral("Destination Server:"), dest);
+        comments->setText(QStringLiteral("Any"));
         comments->setPlaceholderText(QStringLiteral("Any, or CT,MR"));
         formLayout->addRow(QStringLiteral("Modality:"), comments);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &form);

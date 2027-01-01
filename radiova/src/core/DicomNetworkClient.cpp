@@ -119,8 +119,12 @@ bool runFind(const DicomNode &node, DcmDataset &query, const std::function<void(
     } else if (!responses.empty()) {
         const Uint16 status = responses.back()->m_status;
         ok = status == STATUS_Success || (status & 0xf000) == 0xb000;
-        if (!ok)
-            setError(errorMessage, QStringLiteral("C-FIND ended with DIMSE status 0x%1").arg(status, 4, 16, QLatin1Char('0')));
+        if (!ok) {
+            if (status == 0xc000)
+                setError(errorMessage, QStringLiteral("The PACS could not process the query (DIMSE status 0xc000)."));
+            else
+                setError(errorMessage, QStringLiteral("C-FIND ended with DIMSE status 0x%1").arg(status, 4, 16, QLatin1Char('0')));
+        }
     }
     for (QRResponse *response : responses) {
         if (ok && response->m_dataset)
@@ -189,7 +193,9 @@ bool DicomNetworkClient::findStudies(const DicomNode &node, const StudyQueryFilt
 {
     studies.clear();
     // The PACS must be told which letters these are. More of them know Latin-1.
-    const QString typed = filter.patientName + filter.patientId + filter.accessionNumber;
+    const QString typed = filter.patientName + filter.patientId + filter.accessionNumber + filter.patientBirthDate
+                          + filter.studyDescription + filter.referringPhysician + filter.comments + filter.institution
+                          + filter.studyInstanceUid;
     QByteArray set;
     if (typed.toUtf8().size() != typed.size())
         set = QString::fromLatin1(typed.toLatin1()) == typed ? "ISO_IR 100" : "ISO_IR 192";
@@ -203,9 +209,29 @@ bool DicomNetworkClient::findStudies(const DicomNode &node, const StudyQueryFilt
     put(query, DCM_PatientName, filter.patientName);
     put(query, DCM_PatientID, filter.patientId);
     put(query, DCM_AccessionNumber, filter.accessionNumber);
+    put(query, DCM_PatientBirthDate, filter.patientBirthDate);
+    put(query, DCM_StudyDescription, filter.studyDescription);
+    put(query, DCM_ReferringPhysicianName, filter.referringPhysician);
+    put(query, DCM_RETIRED_StudyComments, filter.comments);
+    put(query, DCM_InstitutionName, filter.institution);
+    put(query, DCM_StudyInstanceUID, filter.studyInstanceUid);
     put(query, DCM_StudyDate, filter.studyDate);
-    put(query, DCM_ModalitiesInStudy, filter.modality == QStringLiteral("Any") ? QString() : filter.modality);
-    for (const DcmTagKey &tag : {DCM_StudyTime, DCM_StudyDescription, DCM_StudyInstanceUID,
+    const bool oneModality = !filter.modality.isEmpty() && filter.modality != QStringLiteral("Any")
+                             && !filter.modality.contains(QLatin1Char('\\'));
+    put(query, DCM_ModalitiesInStudy, oneModality ? filter.modality : QString());
+    const auto keepOrEmpty = [&](const DcmTagKey &tag, const QString &value) {
+        if (value.trimmed().isEmpty())
+            put(query, tag, QString());
+    };
+    keepOrEmpty(DCM_PatientBirthDate, filter.patientBirthDate);
+    keepOrEmpty(DCM_StudyDescription, filter.studyDescription);
+    keepOrEmpty(DCM_StudyInstanceUID, filter.studyInstanceUid);
+    keepOrEmpty(DCM_AccessionNumber, filter.accessionNumber);
+    keepOrEmpty(DCM_ReferringPhysicianName, filter.referringPhysician);
+    keepOrEmpty(DCM_InstitutionName, filter.institution);
+    if (filter.comments.trimmed().isEmpty())
+        put(query, DCM_RETIRED_StudyComments, QString());
+    for (const DcmTagKey &tag : {DCM_StudyTime, DCM_PatientAge,
                                  DCM_NumberOfStudyRelatedSeries, DCM_NumberOfStudyRelatedInstances})
         put(query, tag, QString());
     return runFind(node, query, [&studies](DcmDataset *match) {
@@ -214,6 +240,9 @@ bool DicomNetworkClient::findStudies(const DicomNode &node, const StudyQueryFilt
         study.patientId = fromDataset(match, DCM_PatientID);
         study.accessionNumber = fromDataset(match, DCM_AccessionNumber);
         study.studyDate = fromDataset(match, DCM_StudyDate);
+        study.studyTime = fromDataset(match, DCM_StudyTime);
+        study.patientBirthDate = fromDataset(match, DCM_PatientBirthDate);
+        study.patientAge = fromDataset(match, DCM_PatientAge);
         study.modalities = fromDataset(match, DCM_ModalitiesInStudy);
         study.studyDescription = fromDataset(match, DCM_StudyDescription);
         study.studyInstanceUid = fromDataset(match, DCM_StudyInstanceUID);

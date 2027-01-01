@@ -7,7 +7,8 @@
 ;          radiova.exe
 ;          *.dll            (Qt, VTK, GDCM, runtime)
 ;          platforms\       (Qt plugins, preserved subdirs)
-;          sqldrivers\  etc.
+;          sqldrivers\      (includes qsqlpsql.dll)
+;          pgsql\bin|lib|share\  (bundled PostgreSQL catalog server)
 ;   2. makensis /DAPP_VERSION=0.1.0 radiova.nsi
 ;      -> RadiovaSetup-<version>-x64.exe
 ; ============================================================================
@@ -91,11 +92,23 @@ Function .onInit
 FunctionEnd
 
 ; ----------------------------------------------------------------------------
+; Stop a running Radiova and the bundled PostgreSQL server it started.
+; Only PostgreSQL processes running from this install's pgsql folder are
+; stopped, so other PostgreSQL servers on the machine are left alone.
+; ----------------------------------------------------------------------------
+!macro StopInstalledProcesses
+    nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Process -Name postgres -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\pgsql\*' } | Stop-Process -Force -ErrorAction SilentlyContinue"`
+    Sleep 500
+!macroend
+
+; ----------------------------------------------------------------------------
 ; Component sections
 ; ----------------------------------------------------------------------------
 Section "!${APP_NAME} (required)" SEC_CORE
     SectionIn RO
     SetShellVarContext all
+    !insertmacro StopInstalledProcesses
     SetOutPath "$INSTDIR"
 
     ; Entire staged payload (exe + dlls + qt plugin subdirs)
@@ -146,7 +159,7 @@ Section /o "Associate .dcm files (optional)" SEC_DCM
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-    !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE}    "Radiova application, Qt/VTK/GDCM runtime libraries and plugins (required)."
+    !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE}    "Radiova application, bundled PostgreSQL catalog runtime, Qt/VTK/GDCM libraries and plugins (required)."
     !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "Create a ${APP_NAME} shortcut on the desktop."
     !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DCM}     "Adds 'Open with Radiova' for .dcm files. Does not change your default .dcm app."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
@@ -158,8 +171,8 @@ Section "Uninstall"
     SetRegView 64
     SetShellVarContext all
 
-    ; Kill a running instance quietly (best-effort, ignore errors)
-    nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+    ; Kill a running instance and its bundled PostgreSQL server (best-effort)
+    !insertmacro StopInstalledProcesses
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${APP_NAME} DICOM"'
 
     ; Shortcuts
@@ -186,6 +199,7 @@ Section "Uninstall"
     RMDir  "$INSTDIR"
 done:
 
-    ; NOTE: user DICOM database at %LOCALAPPDATA%\Radiova is intentionally
-    ; preserved (contains study index data, not uninstaller-owned).
+    ; NOTE: the user's catalog is intentionally preserved: the PostgreSQL data
+    ; directory lives under %USERPROFILE%\.local\share\Radiova\postgres and
+    ; the legacy SQLite index under %LOCALAPPDATA%\Radiova.
 SectionEnd

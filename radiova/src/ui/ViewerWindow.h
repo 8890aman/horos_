@@ -22,6 +22,7 @@ class QDockWidget;
 class QGridLayout;
 class QLabel;
 class QListWidget;
+class QProgressBar;
 class QMenu;
 class QPushButton;
 class NavigatorWidget;
@@ -137,6 +138,9 @@ private:
     void adjustFusionWindowLevel(int dx, int dy);
     bool loadFusionSeries(int seriesIndex);
     void clearFusion();
+    void showFusionProgress(int done, int total);
+    void hideFusionProgress();
+    void releaseFusionDropdown();
     PlaneGrid paneGrid(int pane) const;
     int paneCount() const;
     int paneSegmentStart(int pane) const;
@@ -236,6 +240,10 @@ private:
     double m_windowWidth = 256.0;
     int m_currentFrame = 0;                    // logical index of active pane
     QComboBox *m_fusionCombo = nullptr;
+    QWidget *m_fusionProgress = nullptr;
+    QProgressBar *m_fusionProgressBar = nullptr;
+    QLabel *m_fusionProgressLabel = nullptr;
+    bool m_fusionLoading = false;
     QComboBox *m_opacityCombo = nullptr;
     QSlider *m_fusionOpacitySlider = nullptr;
     QString m_changedBy;                       // plug-in whose result is on screen

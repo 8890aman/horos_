@@ -7,8 +7,12 @@
 #include <dcmtk/dcmdata/dctagkey.h>
 #include <dcmtk/dcmdata/dctk.h>
 
+#include "ActivityCenter.h"
+
 #include <QFileInfo>
+#include <QSet>
 #include <QSettings>
+#include <QTimer>
 
 #include <algorithm>
 
@@ -170,7 +174,8 @@ bool RoutingRules::matches(const RoutingRule &rule, const QString &modality)
     if (!rule.enabled)
         return false;
     const QString filter = rule.modalityFilter.trimmed();
-    if (filter.isEmpty() || filter.compare(QStringLiteral("Any"), Qt::CaseInsensitive) == 0)
+    if (filter.isEmpty() || filter == QLatin1String("*")
+        || filter.compare(QStringLiteral("Any"), Qt::CaseInsensitive) == 0)
         return true;
     const QStringList accepted = filter.split(QLatin1Char(','), Qt::SkipEmptyParts);
     for (const QString &acceptedModality : accepted) {
@@ -182,29 +187,58 @@ bool RoutingRules::matches(const RoutingRule &rule, const QString &modality)
 
 QStringList RoutingRules::routeFile(const QString &filePath)
 {
+    return routeFiles({filePath});
+}
+
+QStringList RoutingRules::routeFiles(const QStringList &filePaths)
+{
     QStringList matched;
     if (!QSettings().value(QStringLiteral("routing/activate"), true).toBool())
         return matched;
-    const QString modality = modalityOf(filePath);
+
     for (const RoutingRule &r : m_rules) {
-        if (!matches(r, modality))
-            continue;
         const PacsNode destination = PacsNodes::instance().node(r.destinationNodeName);
+        QStringList batch;
+        for (const QString &filePath : filePaths) {
+            if (filePath.isEmpty() || !QFileInfo::exists(filePath))
+                continue;
+            if (!matches(r, modalityOf(filePath)))
+                continue;
+            batch << filePath;
+        }
+        if (batch.isEmpty())
+            continue;
         if (destination.name.isEmpty() || !destination.activated || !destination.send
             || destination.host.trimmed().isEmpty() || destination.aeTitle.trimmed().isEmpty()) {
             const QString message = QStringLiteral("Routing rule \"%1\" cannot send to node \"%2\"")
                                         .arg(r.name, r.destinationNodeName);
             TransferLog::instance().warning(message, QStringLiteral("Send"), QString(), QStringLiteral("Failed"));
-            emit routeFailed(filePath, r.name, message);
+            emit routeFailed(batch.first(), r.name, message);
             continue;
         }
-        PendingSend send;
-        send.ruleName = r.name;
-        send.destination = destination;
-        send.files = {filePath};
-        m_queue.enqueue(send);
+
+        bool merged = false;
+        for (PendingSend &pending : m_queue) {
+            if (pending.ruleName != r.name || pending.destination.name != destination.name)
+                continue;
+            QSet<QString> already(pending.files.begin(), pending.files.end());
+            for (const QString &filePath : batch) {
+                if (!already.contains(filePath))
+                    pending.files << filePath;
+            }
+            merged = true;
+            break;
+        }
+        if (!merged) {
+            PendingSend send;
+            send.ruleName = r.name;
+            send.destination = destination;
+            send.files = batch;
+            m_queue.enqueue(send);
+        }
         matched << r.name;
-        emit fileRouted(filePath, r.name);
+        for (const QString &filePath : batch)
+            emit fileRouted(filePath, r.name);
     }
     startNextJob();
     return matched;
@@ -222,31 +256,48 @@ void RoutingRules::startNextJob()
 
     const QString ruleName = send.ruleName;
     const QString filePath = send.files.value(0);
-    connect(job, &DicomSendJob::finished, this, [this, job, ruleName, filePath](const QVector<DicomSendResult> &results) {
-        const bool ok = std::all_of(results.cbegin(), results.cend(),
-                                    [](const DicomSendResult &r) { return r.success; });
-        if (!ok) {
-            QString message = QStringLiteral("Forwarding via rule \"%1\" failed.").arg(ruleName);
-            if (!results.isEmpty())
-                message = results.first().message;
+    const QString activity = ActivityCenter::instance().begin(
+        QStringLiteral("Forwarding to %1").arg(send.destination.name));
+    ActivityCenter::instance().setProgress(activity, 0, send.files.size());
+    connect(job, &DicomSendJob::progress, this, [activity](int sent, int total, const QString &) {
+        ActivityCenter::instance().setProgress(activity, sent, total);
+    });
+    auto finishJob = [this, job, send, ruleName, filePath, activity](bool ok, const QString &message) {
+        ActivityCenter::instance().end(activity);
+        if (!ok && send.retries > 0) {
+            PendingSend again = send;
+            --again.retries;
+            m_queue.enqueue(again);
+            TransferLog::instance().warning(
+                QStringLiteral("Autorouting \"%1\" failed, will try again: %2").arg(ruleName, message),
+                QStringLiteral("Send"), send.destination.host, QStringLiteral("Failed"));
+        } else if (!ok) {
             emit routeFailed(filePath, ruleName, message);
         }
         job->deleteLater();
         if (m_activeJob == job)
             m_activeJob = nullptr;
-        startNextJob();
+        if (!ok && send.retries > 0)
+            QTimer::singleShot(4000, this, [this]() { startNextJob(); });
+        else
+            startNextJob();
+    };
+    connect(job, &DicomSendJob::finished, this, [finishJob](const QVector<DicomSendResult> &results) {
+        const bool ok = std::all_of(results.cbegin(), results.cend(),
+                                    [](const DicomSendResult &r) { return r.success; });
+        QString message = QStringLiteral("Forwarding failed.");
+        if (!results.isEmpty() && !results.first().message.isEmpty())
+            message = results.first().message;
+        finishJob(ok, message);
     });
-    connect(job, &DicomSendJob::failed, this, [this, job, ruleName, filePath](const QString &message) {
-        emit routeFailed(filePath, ruleName, message);
-        job->deleteLater();
-        if (m_activeJob == job)
-            m_activeJob = nullptr;
-        startNextJob();
+    connect(job, &DicomSendJob::failed, this, [finishJob](const QString &message) {
+        finishJob(false, message);
     });
 
     TransferLog::instance().info(
-        QStringLiteral("Routing %1 to %2 (rule \"%3\")")
-            .arg(QFileInfo(filePath).fileName(), send.destination.name, ruleName),
+        QStringLiteral("Routing %1 file(s) to %2 (rule \"%3\")")
+            .arg(send.files.size())
+            .arg(send.destination.name, ruleName),
         QStringLiteral("Send"), send.destination.host, QStringLiteral("In progress"));
     job->start();
 }

@@ -415,6 +415,20 @@ void ScreenCaptureSession::applyCursor(bool armed)
                 child->unsetCursor();
         }
     }
+    if (!armed && m_host)
+        m_host->unsetCursor();
+    if (!armed) {
+        while (QApplication::overrideCursor())
+            QApplication::restoreOverrideCursor();
+    }
+    if (armed)
+        return;
+    // The image pane keeps its own tool cursor. Clearing the screenshot cursor
+    // is not enough if a later mouse move leaves the camera bitmap in place.
+    for (const QPointer<QWidget> &target : m_targets) {
+        if (target)
+            target->unsetCursor();
+    }
 }
 
 bool ScreenCaptureSession::eventFilter(QObject *watched, QEvent *event)

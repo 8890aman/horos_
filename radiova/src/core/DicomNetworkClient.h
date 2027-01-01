@@ -25,6 +25,12 @@ struct StudyQueryFilter
     QString patientName;
     QString patientId;
     QString accessionNumber;
+    QString patientBirthDate;
+    QString studyDescription;
+    QString referringPhysician;
+    QString comments;
+    QString institution;
+    QString studyInstanceUid;
     QString modality;
     QString studyDate;
 };
@@ -37,6 +43,9 @@ struct RemoteStudy
     QString modalities;
     QString studyDescription;
     QString studyDate;
+    QString studyTime;
+    QString patientBirthDate;
+    QString patientAge;
     QString studyInstanceUid;
     QString seriesCount;
     QString instanceCount;

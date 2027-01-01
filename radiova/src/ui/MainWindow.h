@@ -15,20 +15,25 @@ class DicomListener;
 class ImageViewport;
 class QAction;
 class QCheckBox;
+class QCloseEvent;
 class QComboBox;
+class QEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QDragEnterEvent;
 class QDropEvent;
+class QLocalServer;
 class QPushButton;
 class QResizeEvent;
 class QShowEvent;
+class QSystemTrayIcon;
 class QSlider;
 class QSplitter;
 class QTimer;
 class TransferLogDialog;
+class QueryRetrieveDialog;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -42,12 +47,18 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     void importPaths(const QStringList &paths);
+    void showDatabaseWindow();
+    void quitRadiova();
+    // Another launch asks this running copy to come back to the front.
+    bool listenForOtherLaunches();
 
 protected:
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
 private slots:
     void importFiles();
@@ -62,6 +73,8 @@ private slots:
     void showQueryRetrieve();
     void showQueryRetrieveForPatient();
     void showQueryRetrieveForNode(const QString &nodeName);
+    void ensureQueryRetrieveDialog();
+    void refreshActivity();
     void showAbout();
     void updateSeriesPreview();
     void showPreviewFrame(int index);
@@ -115,6 +128,8 @@ private slots:
     void sendSelectedToPacs();
     void showTransferLog();
     void configureAutoQuery();
+    void ensureAutoQuery();
+    void startSavedAutoQuery();
     void configureListener();
     void configureRoutingRules();
 
@@ -130,7 +145,7 @@ public slots:
 private:
     void buildUi();
     void buildMenusAndToolbar();
-    void scanAndPopulate(const QStringList &paths);
+    void scanAndPopulate(const QStringList &paths, bool routeNewFiles = true);
     // scanAndPopulate for the Import commands, which may open the viewer.
     void importByUser(const QStringList &paths);
     // Converts files that are not DICOM and returns what is left to scan.
@@ -214,4 +229,19 @@ private:
     DicomListener *m_listener = nullptr;
     AutoQuery *m_autoQuery = nullptr;
     TransferLogDialog *m_transferLog = nullptr;
+    QueryRetrieveDialog *m_queryDialog = nullptr;
+    QListWidget *m_activityList = nullptr;
+    QLabel *m_activityHeader = nullptr;
+    QTimer *m_activityClock = nullptr;
+    QString m_receiveActivity;
+    QString m_autoPullActivity;
+    int m_receiveCount = 0;
+    bool m_scanRunning = false;
+    bool m_pendingScanRoute = false;
+    QStringList m_pendingScanPaths;
+    bool m_autoQueryWired = false;
+    bool m_quitting = false;
+    QSystemTrayIcon *m_tray = nullptr;
+    QLocalServer *m_launchServer = nullptr;
+    void setupBackgroundStay();
 };

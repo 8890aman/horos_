@@ -47,6 +47,7 @@ public:
     bool start(const Settings &settings, QString *errorMessage = nullptr);
     void stop();
     bool isRunning() const;
+    bool isListening() const;
 
     Settings settings() const;
     void setSettings(const Settings &settings);

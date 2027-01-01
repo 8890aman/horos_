@@ -96,6 +96,48 @@ bool retrieved(const RetrieveResponse &last)
             || last.m_numberOfFailedSubops == 0);
 }
 
+class ProgressScu : public DcmSCU
+{
+public:
+    RetrieveProgress progress;
+    int stored = 0;
+
+    void report(int received, int remaining)
+    {
+        if (progress)
+            progress(received, remaining);
+    }
+
+    OFCondition handleMOVEResponse(const T_ASC_PresentationContextID presID, RetrieveResponse *response,
+                                   OFBool &waitForNextResponse) override
+    {
+        if (response)
+            report(int(response->m_numberOfCompletedSubops), int(response->m_numberOfRemainingSubops));
+        return DcmSCU::handleMOVEResponse(presID, response, waitForNextResponse);
+    }
+
+    OFCondition handleCGETResponse(const T_ASC_PresentationContextID presID, RetrieveResponse *response,
+                                   OFBool &continueCGETSession) override
+    {
+        if (response) {
+            const int completed = int(response->m_numberOfCompletedSubops);
+            report(qMax(stored, completed), int(response->m_numberOfRemainingSubops));
+        }
+        return DcmSCU::handleCGETResponse(presID, response, continueCGETSession);
+    }
+
+    OFCondition handleSTORERequest(const T_ASC_PresentationContextID presID, DcmDataset *incomingObject,
+                                   OFBool &continueCGETSession, Uint16 &cStoreReturnStatus) override
+    {
+        const OFCondition cond = DcmSCU::handleSTORERequest(presID, incomingObject, continueCGETSession, cStoreReturnStatus);
+        if (cond.good()) {
+            ++stored;
+            report(stored, -1);
+        }
+        return cond;
+    }
+};
+
 void fillIdentifier(DcmDataset &identifier, const RetrieveTarget &target)
 {
     identifier.putAndInsertString(DCM_QueryRetrieveLevel, target.level());
@@ -160,7 +202,8 @@ int writeMultipartDicom(const QByteArray &body, const QByteArray &contentType, c
 }
 
 bool DicomRetrieve::moveStudyToAe(const DicomNode &node, const RetrieveTarget &target,
-                                  const QString &destinationAe, QString *errorMessage, int localPort)
+                                  const QString &destinationAe, QString *errorMessage, int localPort,
+                                  const RetrieveProgress &progress)
 {
     if (node.host.trimmed().isEmpty() || node.port <= 0 || node.port > 65535) {
         setError(errorMessage, QStringLiteral("A valid PACS host and port are required."));
@@ -172,7 +215,8 @@ bool DicomRetrieve::moveStudyToAe(const DicomNode &node, const RetrieveTarget &t
     }
 
     std::unique_ptr<DcmTLSTransportLayer> tlsLayer;
-    DcmSCU scu;
+    ProgressScu scu;
+    scu.progress = progress;
     scu.setAETitle(node.callingAeTitle.trimmed().toUtf8().constData());
     scu.setPeerHostName(node.host.trimmed().toUtf8().constData());
     scu.setPeerPort(static_cast<Uint16>(node.port));
@@ -226,7 +270,8 @@ bool DicomRetrieve::moveStudyToAe(const DicomNode &node, const RetrieveTarget &t
 }
 
 bool DicomRetrieve::getStudy(const DicomNode &node, const RetrieveTarget &target,
-                             const QString &outputDirectory, QString *errorMessage)
+                             const QString &outputDirectory, QString *errorMessage,
+                             const RetrieveProgress &progress)
 {
     if (!prepareOutput(outputDirectory, errorMessage))
         return false;
@@ -236,7 +281,8 @@ bool DicomRetrieve::getStudy(const DicomNode &node, const RetrieveTarget &target
     }
 
     std::unique_ptr<DcmTLSTransportLayer> tlsLayer;
-    DcmSCU scu;
+    ProgressScu scu;
+    scu.progress = progress;
     scu.setAETitle(node.callingAeTitle.trimmed().toUtf8().constData());
     scu.setPeerHostName(node.host.trimmed().toUtf8().constData());
     scu.setPeerPort(static_cast<Uint16>(node.port));
@@ -297,13 +343,19 @@ bool DicomRetrieve::getStudy(const DicomNode &node, const RetrieveTarget &target
 }
 
 bool DicomRetrieve::retrieveWado(const PacsNode &node, const RetrieveTarget &target,
-                                 const QString &outputDirectory, QString *errorMessage)
+                                 const QString &outputDirectory, QString *errorMessage,
+                                 const RetrieveProgress &progress)
 {
     if (target.instances.size() > 1) {
         // DICOMweb names one instance per address.
+        int received = 0;
+        const int total = target.instances.size();
         for (const QString &instance : target.instances) {
             if (!retrieveWado(node, RetrieveTarget(target.study, target.series, {instance}), outputDirectory, errorMessage))
                 return false;
+            ++received;
+            if (progress)
+                progress(received, total - received);
         }
         return true;
     }
@@ -369,5 +421,7 @@ bool DicomRetrieve::retrieveWado(const PacsNode &node, const RetrieveTarget &tar
         setError(errorMessage, QStringLiteral("WADO returned no DICOM instances."));
         return false;
     }
+    if (progress)
+        progress(written, 0);
     return true;
 }

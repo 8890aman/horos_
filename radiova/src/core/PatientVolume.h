@@ -6,6 +6,7 @@
 #include <QString>
 
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <vector>
 
@@ -38,7 +39,8 @@ struct PlaneGrid
 class PatientVolume
 {
 public:
-    static PatientVolume fromReader(const DicomImageReader &reader, QString *errorMessage = nullptr);
+    static PatientVolume fromReader(const DicomImageReader &reader, QString *errorMessage = nullptr,
+                                    const std::function<void(int, int)> &progress = {});
 
     bool valid() const { return m_width > 0 && m_height > 0 && m_z.size() >= 2; }
     int width() const { return m_width; }

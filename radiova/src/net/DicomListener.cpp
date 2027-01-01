@@ -523,6 +523,7 @@ public:
     // Linux: DCMTK calls setuid(), which signals them all. Let it finish before
     // anything connects.
     void waitUntilOpen() { m_open.tryAcquire(1, 5000); }
+    bool isListening() const { return m_listening.load(); }
 
     void run() override
     {
@@ -573,9 +574,11 @@ public:
             QStringLiteral("Receive"), QString(), QStringLiteral("In progress"));
 
         cond = scp.openListenPort();
+        m_listening.store(cond.good());
         m_open.release();
         if (cond.good())
             cond = scp.acceptAssociations(); // returns once the stop flag is set
+        m_listening.store(false);
         if (cond.bad() && !m_stop->load()) {
             m_error = QStringLiteral("Storage SCP stopped: %1").arg(fromOF(cond));
             TransferLog::instance().error(m_error, QStringLiteral("Receive"),
@@ -597,6 +600,7 @@ private:
     QString m_inboxDir;
     std::atomic_bool *m_stop;
     QSemaphore m_open;
+    std::atomic_bool m_listening{false};
     QString m_error;
 };
 
@@ -694,6 +698,15 @@ bool DicomListener::isRunning() const
     return m_running.load();
 }
 
+bool DicomListener::isListening() const
+{
+    if (!m_running.load() || !m_thread)
+        return false;
+    if (!m_thread->isListening())
+        return false;
+    return !m_secureThread || m_secureThread->isListening();
+}
+
 bool DicomListener::start(QString *errorMessage)
 {
     return start(m_settings, errorMessage);
@@ -701,8 +714,11 @@ bool DicomListener::start(QString *errorMessage)
 
 bool DicomListener::start(const Settings &settings, QString *errorMessage)
 {
-    if (m_running.load())
-        return true;
+    if (m_running.load()) {
+        if (isListening())
+            return true;
+        stop();
+    }
     if (settings.port <= 0 || settings.port > 65535) {
         if (errorMessage)
             *errorMessage = QStringLiteral("A valid listener port (1-65535) is required.");
@@ -762,6 +778,17 @@ bool DicomListener::start(const Settings &settings, QString *errorMessage)
     m_thread->waitUntilOpen();
     if (m_secureThread)
         m_secureThread->waitUntilOpen();
+    if (!m_thread->isListening() || (m_secureThread && !m_secureThread->isListening())) {
+        const QString why = !m_thread->error().isEmpty()
+                                ? m_thread->error()
+                                : (m_secureThread && !m_secureThread->error().isEmpty()
+                                       ? m_secureThread->error()
+                                       : QStringLiteral("The DICOM listener did not open its port."));
+        stop();
+        if (errorMessage)
+            *errorMessage = why;
+        return false;
+    }
     return true;
 }
 

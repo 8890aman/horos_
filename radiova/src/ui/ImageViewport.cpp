@@ -15,6 +15,7 @@
 #include <QMap>
 #include <QMouseEvent>
 #include <QCursor>
+#include <QEnterEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -27,6 +28,44 @@
 #include <limits>
 
 namespace {
+
+QColor measurementPaletteColor(int index)
+{
+    static const QColor colors[] = {
+        QColor(55, 214, 122),
+        QColor(80, 190, 255),
+        QColor(255, 210, 70),
+        QColor(255, 140, 70),
+        QColor(230, 120, 255),
+        QColor(255, 110, 150),
+        QColor(120, 230, 210),
+        QColor(190, 220, 80),
+    };
+    const int count = int(sizeof(colors) / sizeof(colors[0]));
+    return colors[((index % count) + count) % count];
+}
+
+QColor measurementDrawColor(const QColor &color, int index)
+{
+    return color.isValid() ? color : measurementPaletteColor(index);
+}
+
+QPointF nearestPointOnRect(const QRectF &rect, const QPointF &point)
+{
+    return QPointF(std::clamp(point.x(), rect.left(), rect.right()),
+                   std::clamp(point.y(), rect.top(), rect.bottom()));
+}
+
+void drawDottedLeader(QPainter &painter, const QPointF &from, const QRectF &label, const QColor &color)
+{
+    if (label.contains(from))
+        return;
+    QPen pen(color, 1.2, Qt::DotLine);
+    pen.setCosmetic(true);
+    painter.setPen(pen);
+    painter.setBrush(Qt::NoBrush);
+    painter.drawLine(from, nearestPointOnRect(label, from));
+}
 
 // Evenly resample a closed polygon to `count` vertices by arc length.
 QVector<QPointF> resampleClosedPolygon(const QVector<QPointF> &pts, int count)
@@ -298,16 +337,45 @@ QRectF ImageViewport::labelRectFor(const Annotation &annotation, const QFontMetr
     return QRectF(anchor - QPointF(4, 16), QSizeF(metrics.horizontalAdvance(label) + 12, 20));
 }
 
+QFont ImageViewport::roiLabelFont() const
+{
+    QFont roiFont = font();
+    roiFont.setPointSize(std::max(8, m_roiFontSize));
+    return roiFont;
+}
+
 int ImageViewport::labelAt(const QPointF &viewPos) const
 {
     if (m_image.isNull() || !roisVisible())
         return -1;
-    const QFontMetrics metrics(font());
+    const QFontMetrics metrics(roiLabelFont());
     for (int i = m_annotations.size() - 1; i >= 0; --i) {
         const Annotation &annotation = m_annotations[i];
         if (annotation.slice != m_currentSlice)
             continue;
         if (labelRectFor(annotation, metrics).contains(viewPos))
+            return i;
+    }
+    return -1;
+}
+
+QRectF ImageViewport::measurementLabelRect(const MeasurementLine &line, const QFontMetrics &metrics) const
+{
+    const QString label = measurementText(line);
+    const QPointF origin = imageToViewport(line.end) + line.labelOffset;
+    return QRectF(origin, QSizeF(metrics.horizontalAdvance(label) + 12, 20));
+}
+
+int ImageViewport::measurementLabelAt(const QPointF &viewPos) const
+{
+    if (m_image.isNull() || !roisVisible())
+        return -1;
+    const QFontMetrics metrics(roiLabelFont());
+    for (int i = m_measurements.size() - 1; i >= 0; --i) {
+        const MeasurementLine &line = m_measurements[i];
+        if (line.slice != m_currentSlice)
+            continue;
+        if (measurementLabelRect(line, metrics).contains(viewPos))
             return i;
     }
     return -1;
@@ -421,6 +489,7 @@ void ImageViewport::setToolMode(ToolMode mode)
         m_activeAnnotation = Annotation();
         m_hoverValid = false;
         m_labelDragIndex = -1;
+        m_labelDragMeasurement = false;
         m_selection = Selection();
         m_selDragging = false;
         m_repulsing = false;
@@ -543,6 +612,7 @@ void ImageViewport::setCurrentSlice(int slice)
     m_activeAnnotation = Annotation();
     m_hoverValid = false;
     m_labelDragIndex = -1;
+    m_labelDragMeasurement = false;
     m_selection = Selection();
     m_selDragging = false;
     m_repulsing = false;
@@ -556,6 +626,8 @@ void ImageViewport::appendMeasurement(const MeasurementLine &line)
 {
     MeasurementLine committed = line;
     committed.slice = m_currentSlice;
+    if (!committed.color.isValid())
+        committed.color = measurementPaletteColor(m_measurements.size());
     m_measurements << committed;
     m_undoHistory << UndoEntry{true, m_currentSlice};
 }
@@ -679,7 +751,8 @@ void ImageViewport::paintEvent(QPaintEvent *event)
                 }
                 for (int i = 0; i < lines.size(); ++i) {
                     const bool firstCobb = m_displayCobb && committed >= 2 && i == 0 && !m_measuring;
-                    QPen measurementPen(firstCobb ? QColor(255, 220, 40) : QColor(55, 214, 122), firstCobb ? 3.2 : 1.6);
+                    const QColor color = measurementDrawColor(lines[i].color, i);
+                    QPen measurementPen(firstCobb ? QColor(255, 220, 40) : color, firstCobb ? 3.2 : 1.6);
                     measurementPen.setCosmetic(true);
                     painter.setPen(measurementPen);
                     painter.drawLine(lines[i].start, lines[i].end);
@@ -734,33 +807,42 @@ void ImageViewport::paintEvent(QPaintEvent *event)
 
         if (roisVisible()) {
             painter.save();
-            QFont roiFont = font();
-            roiFont.setPointSize(std::max(8, m_roiFontSize));
-            painter.setFont(roiFont);
+            painter.setFont(roiLabelFont());
             painter.setBrush(Qt::NoBrush);
             const QFontMetrics metrics(painter.font());
             QVector<MeasurementLine> lines;
-            for (const MeasurementLine &line : m_measurements) {
-                if (line.slice == m_currentSlice)
-                    lines << line;
+            QVector<int> lineIndexes;
+            for (int i = 0; i < m_measurements.size(); ++i) {
+                if (m_measurements[i].slice == m_currentSlice) {
+                    lines << m_measurements[i];
+                    lineIndexes << i;
+                }
             }
-            if (m_measuring)
-                lines << m_activeMeasurement;
-            for (const MeasurementLine &line : lines) {
+            if (m_measuring) {
+                MeasurementLine preview = m_activeMeasurement;
+                preview.color = measurementPaletteColor(m_measurements.size());
+                lines << preview;
+                lineIndexes << m_measurements.size();
+            }
+            for (int i = 0; i < lines.size(); ++i) {
+                const MeasurementLine &line = lines[i];
+                const QColor color = measurementDrawColor(line.color, lineIndexes[i]);
                 const QPointF start = imageToViewport(line.start);
                 const QPointF end = imageToViewport(line.end);
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(QColor(55, 214, 122));
+                painter.setBrush(color);
                 painter.drawEllipse(start, 3.5, 3.5);
                 painter.drawEllipse(end, 3.5, 3.5);
 
                 const QString label = measurementText(line);
-                const QRectF textRect(end + QPointF(9, -22), QSizeF(metrics.horizontalAdvance(label) + 12, 20));
+                const QRectF textRect = measurementLabelRect(line, metrics);
+                if (line.labelMoved)
+                    drawDottedLeader(painter, end, textRect, color);
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(QColor(5, 7, 8, 210));
                 painter.drawRoundedRect(textRect, 4, 4);
                 painter.setBrush(Qt::NoBrush);
-                painter.setPen(QColor(145, 245, 180));
+                painter.setPen(color.lighter(140));
                 painter.drawText(textRect.adjusted(6, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
             }
 
@@ -802,9 +884,12 @@ void ImageViewport::paintEvent(QPaintEvent *event)
                     annotation.type == AnnotationType::Arrow || annotation.type == AnnotationType::LayerRoi)
                     anchorPoint = annotation.points.first();
                 const QPointF anchor = imageToViewport(anchorPoint) + annotation.labelOffset;
+                const QRectF labelRect(anchor - QPointF(4, 16), QSizeF(metrics.horizontalAdvance(label) + 12, 20));
+                if (annotation.labelOffset != QPointF(8, -18))
+                    drawDottedLeader(painter, imageToViewport(anchorPoint), labelRect, QColor(145, 245, 180));
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(QColor(5, 7, 8, 210));
-                painter.drawRoundedRect(QRectF(anchor - QPointF(4, 16), QSizeF(metrics.horizontalAdvance(label) + 12, 20)), 4, 4);
+                painter.drawRoundedRect(labelRect, 4, 4);
                 painter.setBrush(Qt::NoBrush);
                 painter.setPen(QColor(145, 245, 180));
                 painter.drawText(anchor, label);
@@ -1100,8 +1185,19 @@ void ImageViewport::mousePressEvent(QMouseEvent *event)
         const int grabbedLabel = labelAt(event->position());
         if (grabbedLabel >= 0) {
             m_labelDragIndex = grabbedLabel;
+            m_labelDragMeasurement = false;
             m_labelDragStart = event->position();
             m_labelDragOrigin = m_annotations[grabbedLabel].labelOffset;
+            setCursor(Qt::ClosedHandCursor);
+            event->accept();
+            return;
+        }
+        const int grabbedMeasurementLabel = measurementLabelAt(event->position());
+        if (grabbedMeasurementLabel >= 0) {
+            m_labelDragIndex = grabbedMeasurementLabel;
+            m_labelDragMeasurement = true;
+            m_labelDragStart = event->position();
+            m_labelDragOrigin = m_measurements[grabbedMeasurementLabel].labelOffset;
             setCursor(Qt::ClosedHandCursor);
             event->accept();
             return;
@@ -1256,8 +1352,19 @@ void ImageViewport::placeDetachButton()
     m_detachButton->raise();
 }
 
+void ImageViewport::enterEvent(QEnterEvent *event)
+{
+    QWidget::enterEvent(event);
+    // A screenshot cursor is a bitmap. If it is still on the pane after the
+    // screenshot tool is turned off, put the current tool cursor back.
+    if (cursor().shape() == Qt::BitmapCursor)
+        setToolMode(m_toolMode);
+}
+
 void ImageViewport::mouseMoveEvent(QMouseEvent *event)
 {
+    if (cursor().shape() == Qt::BitmapCursor)
+        setToolMode(m_toolMode);
     if (m_cornerOverlay.enabled) {
         m_overlayMouse = event->position();
         m_overlayMouseValid = true;
@@ -1273,9 +1380,16 @@ void ImageViewport::mouseMoveEvent(QMouseEvent *event)
     else if (cursor().shape() == Qt::PointingHandCursor)
         unsetCursor();
     if (m_labelDragIndex >= 0) {
-        if (event->buttons() & Qt::LeftButton && m_labelDragIndex < m_annotations.size()) {
-            m_annotations[m_labelDragIndex].labelOffset = m_labelDragOrigin + (event->position() - m_labelDragStart);
-            update();
+        if (event->buttons() & Qt::LeftButton) {
+            const QPointF offset = m_labelDragOrigin + (event->position() - m_labelDragStart);
+            if (m_labelDragMeasurement && m_labelDragIndex < m_measurements.size()) {
+                m_measurements[m_labelDragIndex].labelOffset = offset;
+                m_measurements[m_labelDragIndex].labelMoved = true;
+                update();
+            } else if (!m_labelDragMeasurement && m_labelDragIndex < m_annotations.size()) {
+                m_annotations[m_labelDragIndex].labelOffset = offset;
+                update();
+            }
         }
         event->accept();
         return;
@@ -1341,7 +1455,7 @@ void ImageViewport::mouseMoveEvent(QMouseEvent *event)
     }
 
     if (!m_dragging) {
-        setCursor(labelAt(event->position()) >= 0 ? Qt::SizeAllCursor :
+        setCursor(labelAt(event->position()) >= 0 || measurementLabelAt(event->position()) >= 0 ? Qt::SizeAllCursor :
                   m_toolMode == ToolMode::Pan ? Qt::OpenHandCursor :
                   m_toolMode == ToolMode::Zoom ? Qt::SizeVerCursor :
                   m_toolMode == ToolMode::Select ? Qt::ArrowCursor :
@@ -1408,6 +1522,8 @@ void ImageViewport::mouseReleaseEvent(QMouseEvent *event)
     }
     if (m_labelDragIndex >= 0 && event->button() == Qt::LeftButton) {
         m_labelDragIndex = -1;
+        m_labelDragMeasurement = false;
+        emit annotationsChanged();
         setToolMode(m_toolMode);
         event->accept();
         return;
@@ -2590,14 +2706,11 @@ ImageViewport::OverlayHit ImageViewport::overlayAt(const QPoint &viewPos) const
         return hit;
     }
 
-    const QFontMetrics metrics(font());
     for (int i = m_measurements.size() - 1; i >= 0; --i) {
         const MeasurementLine &line = m_measurements[i];
         if (line.slice != m_currentSlice)
             continue;
-        const QString text = measurementText(line);
-        const QPointF end = imageToViewport(line.end);
-        const QRectF textRect(end + QPointF(9, -22), QSizeF(metrics.horizontalAdvance(text) + 12, 20));
+        const QRectF textRect = measurementLabelRect(line, QFontMetrics(roiLabelFont()));
         if (textRect.contains(viewPos)) {
             hit.found = true;
             hit.measurement = true;
@@ -2801,8 +2914,13 @@ QVector<RoiStore::RoiEntry> ImageViewport::roiEntries() const
 QVector<RoiStore::Measurement> ImageViewport::measurementEntries() const
 {
     QVector<RoiStore::Measurement> measurements;
-    for (const MeasurementLine &line : m_measurements)
-        measurements << RoiStore::Measurement{line.start, line.end, line.slice};
+    for (const MeasurementLine &line : m_measurements) {
+        RoiStore::Measurement entry{line.start, line.end, line.slice};
+        entry.labelOffset = line.labelOffset;
+        entry.labelMoved = line.labelMoved;
+        entry.color = line.color;
+        measurements << entry;
+    }
     return measurements;
 }
 
@@ -2826,8 +2944,14 @@ void ImageViewport::replaceAnnotations(const QVector<RoiStore::RoiEntry> &rois,
         m_nextGroupId = std::max(m_nextGroupId, entry.groupId);
         m_annotations << a;
     }
-    for (const RoiStore::Measurement &m : measurements)
-        m_measurements << MeasurementLine{m.start, m.end, m.slice};
+    for (int i = 0; i < measurements.size(); ++i) {
+        const RoiStore::Measurement &m = measurements[i];
+        MeasurementLine line{m.start, m.end, m.slice};
+        line.labelOffset = m.labelOffset;
+        line.labelMoved = m.labelMoved;
+        line.color = m.color.isValid() ? m.color : measurementPaletteColor(i);
+        m_measurements << line;
+    }
     m_selection = Selection();
     m_selDragging = false;
     emit annotationsChanged();
@@ -2864,8 +2988,14 @@ bool ImageViewport::loadRoiFile(const QString &filePath, bool replace)
         m_nextGroupId = std::max(m_nextGroupId, entry.groupId);
         m_annotations << a;
     }
-    for (const RoiStore::Measurement &m : measurements)
-        m_measurements << MeasurementLine{m.start, m.end, m.slice};
+    for (int i = 0; i < measurements.size(); ++i) {
+        const RoiStore::Measurement &m = measurements[i];
+        MeasurementLine line{m.start, m.end, m.slice};
+        line.labelOffset = m.labelOffset;
+        line.labelMoved = m.labelMoved;
+        line.color = m.color.isValid() ? m.color : measurementPaletteColor(m_measurements.size());
+        m_measurements << line;
+    }
     m_selection = Selection();
     m_selDragging = false;
     emit annotationsChanged();

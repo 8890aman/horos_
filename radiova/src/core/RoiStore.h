@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -21,6 +22,9 @@ public:
         QPointF start;
         QPointF end;
         int slice = 0;
+        QPointF labelOffset = QPointF(9, -22);
+        bool labelMoved = false;
+        QColor color;
     };
 
     struct RoiEntry
@@ -76,6 +80,10 @@ public:
             obj[QStringLiteral("start")] = pointToJson(m.start);
             obj[QStringLiteral("end")] = pointToJson(m.end);
             obj[QStringLiteral("slice")] = m.slice;
+            obj[QStringLiteral("labelOffset")] = pointToJson(m.labelOffset);
+            obj[QStringLiteral("labelMoved")] = m.labelMoved;
+            if (m.color.isValid())
+                obj[QStringLiteral("color")] = m.color.name(QColor::HexRgb);
             measurementArray.append(obj);
         }
         QJsonObject root;
@@ -145,6 +153,12 @@ public:
             m.start = pointFromJson(obj.value(QStringLiteral("start")));
             m.end = pointFromJson(obj.value(QStringLiteral("end")));
             m.slice = obj.value(QStringLiteral("slice")).toInt();
+            if (obj.contains(QStringLiteral("labelOffset")))
+                m.labelOffset = pointFromJson(obj.value(QStringLiteral("labelOffset")));
+            m.labelMoved = obj.value(QStringLiteral("labelMoved")).toBool();
+            const QColor stored(obj.value(QStringLiteral("color")).toString());
+            if (stored.isValid())
+                m.color = stored;
             measurements << m;
         }
         return true;

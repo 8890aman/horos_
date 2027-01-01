@@ -1,5 +1,7 @@
 #include "AnonymizeDialog.h"
 
+#include "../net/ActivityCenter.h"
+
 #include <QApplication>
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -164,6 +166,11 @@ void AnonymizeDialog::runAnonymization()
     m_runButton->setEnabled(false);
     m_progress->setValue(0);
     m_written = 0;
+    int totalFiles = 0;
+    for (const StudyRecord &record : m_records)
+        totalFiles += record.filePaths.size();
+    const QString anonymizeActivity = ActivityCenter::instance().begin(QStringLiteral("Anonymizing..."));
+    ActivityCenter::instance().setProgress(anonymizeActivity, 0, totalFiles);
 
     QStringList problems;
     int fileBase = 0;
@@ -174,15 +181,17 @@ void AnonymizeDialog::runAnonymization()
             ? QStringLiteral("%1/series%2").arg(m_destDir).arg(recordIndex, 2, 10, QLatin1Char('0'))
             : m_destDir;
         const QString error = anonymizer.anonymize(record, options, subDir,
-            [this, fileBase](int done, int total, const QString &) {
+            [this, fileBase, anonymizeActivity](int done, int total, const QString &) {
                 m_progress->setValue(fileBase + done);
                 m_progress->setMaximum(fileBase + total);
+                ActivityCenter::instance().setProgress(anonymizeActivity, fileBase + done, fileBase + total);
                 QApplication::processEvents();
             });
         if (!error.isEmpty())
             problems << error;
         fileBase += record.filePaths.size();
     }
+    ActivityCenter::instance().end(anonymizeActivity);
     m_written = fileBase - problems.size(); // approximation; successes counted below via progress
 
     m_statusLabel->setText(QStringLiteral("Done — output in %1").arg(m_destDir));

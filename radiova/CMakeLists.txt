@@ -44,6 +44,8 @@ set(RADIOVA_SOURCES
     src/core/EmailSender.cpp
     src/core/MediaBurner.cpp
     src/core/RoiStore.cpp
+    src/net/ActivityCenter.cpp
+    src/net/ActivityCenter.h
     src/net/AutoQuery.cpp
     src/net/DicomListener.cpp
     src/net/DicomQueryServer.cpp
@@ -134,6 +136,15 @@ target_link_libraries(radiova_objects PUBLIC
 add_executable(radiova src/main.cpp resources/radiova.qrc)
 target_link_libraries(radiova PRIVATE radiova_objects)
 
+# Qt loads QPSQL from sqldrivers beside the binary. The system package is not
+# installed here, so copy the user-local driver when it is present.
+set(RADIOVA_PSQL_PLUGIN "$ENV{HOME}/.local/radiova-postgres/usr/lib/x86_64-linux-gnu/qt6/plugins/sqldrivers/libqsqlpsql.so")
+if(EXISTS "${RADIOVA_PSQL_PLUGIN}")
+    add_custom_command(TARGET radiova POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:radiova>/sqldrivers"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${RADIOVA_PSQL_PLUGIN}" "$<TARGET_FILE_DIR:radiova>/sqldrivers/libqsqlpsql.so")
+endif()
+
 if(WIN32)
     set_target_properties(radiova PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
@@ -161,7 +172,7 @@ if(TARGET Qt6::Test AND RADIOVA_TESTS)
         target_link_libraries(${name} PRIVATE radiova_objects Qt6::Test)
         target_compile_definitions(${name} PRIVATE SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME ${name} COMMAND ${name})
-        set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+        set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=$ENV{HOME}/.local/radiova-postgres/usr/lib/x86_64-linux-gnu/qt6/plugins" TIMEOUT 300)
     endforeach()
 endif()
 

@@ -24,6 +24,7 @@
 #include <QButtonGroup>
 #include <QApplication>
 #include <QFont>
+#include <QFontMetrics>
 #include <QIcon>
 #include <QPen>
 #include <QCheckBox>
@@ -38,6 +39,7 @@
 #include <QDockWidget>
 #include <QEnterEvent>
 #include <QEvent>
+#include <QEventLoop>
 #include <QWindow>
 #include <QFile>
 #include <QFileDialog>
@@ -61,6 +63,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
+#include <QProgressBar>
 #include <QScreen>
 #include <QShowEvent>
 #include <QTimer>
@@ -652,9 +655,12 @@ bool ViewerWindow::loadRecord(const StudyRecord &record, const QVector<StudyReco
         const QSignalBlocker blocker(m_fusionCombo);
         m_fusionCombo->clear();
         m_fusionCombo->addItem(QStringLiteral("Off"));
-        for (int i = 0; i < m_relatedSeries.size(); ++i)
+        for (int i = 0; i < m_relatedSeries.size(); ++i) {
+            if (i == m_currentSeriesIndex)
+                continue;
             m_fusionCombo->addItem(QStringLiteral("%1 · %2%3").arg(m_relatedSeries[i].modality, m_relatedSeries[i].displaySeries(),
                 m_relatedSeries[i].studyInstanceUid == m_studyUid ? QString() : QStringLiteral(" (other study)")), i);
+        }
     }
     clearFusion();
     m_fusionOpacitySlider->setEnabled(false);
@@ -1028,7 +1034,8 @@ void ViewerWindow::buildUi()
         QMenu::item:selected { background: #2f66c4; color: white; }
         QMenu::item:disabled { color: #8a8a8a; }
         QToolBar { background: #f4f4f4; border: 0; border-bottom: 1px solid #c8c8c8; padding: 0px; spacing: 0px; }
-        QToolBar#viewerToolbar QToolButton { padding: 1px 2px; font-size: 10px; background: transparent; border: 0; }
+        QToolBar#viewerToolbar QToolButton { padding: 1px 2px; font-size: 10px; background: transparent; border: 0; color: #1a1a1a; }
+        QToolBar#viewerToolbar QToolButton:checked { background: #d5e4f7; border: 1px solid #8eadd4; }
         QToolBar#viewerToolbar QToolButton#mouseTool { border: 1px solid #b5b5b5; border-radius: 0; background: #f7f7f7; padding: 1px; }
         QToolBar#viewerToolbar QToolButton#mouseTool:checked { background: #d6e6fb; border-color: #6d8eb8; }
         QToolBar#viewerToolbar QToolButton#seriesPopup { background: #111111; border: 1px solid #8d8d8d; padding: 1px; }
@@ -1036,14 +1043,15 @@ void ViewerWindow::buildUi()
         QToolBar#viewerToolbar QToolButton#roiArrow { border: 1px solid #b5b5b5; border-left: 0; border-radius: 0; background: #f7f7f7; padding: 0; }
         QToolBar#viewerToolbar QToolButton#roiArrow:hover { background: #e7eef8; }
         QToolBar#viewerToolbar QToolButton#roiArrow::menu-indicator { image: none; width: 0px; }
-        QToolBar#viewerToolbar QRadioButton { font-size: 10px; spacing: 2px; }
-        QToolBar#viewerToolbar QCheckBox { font-size: 10px; spacing: 2px; }
+        QToolBar#viewerToolbar QRadioButton { color: #1a1a1a; font-size: 10px; spacing: 2px; }
+        QToolBar#viewerToolbar QRadioButton::indicator { width: 12px; height: 12px; }
+        QToolBar#viewerToolbar QCheckBox { color: #1a1a1a; font-size: 10px; spacing: 2px; }
         QToolBar#viewerToolbar QComboBox { font-size: 10px; color: #1a1a1a; background: #ffffff; border: 1px solid #b7b7b7; border-radius: 3px; min-height: 16px; max-height: 17px; padding: 0 16px 0 4px; }
         QToolBar#viewerToolbar QComboBox:disabled { color: #8a8a8a; background: #f3f3f3; }
         QToolBar#viewerToolbar QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 14px; border: 0; }
         QToolBar#viewerToolbar QComboBox::down-arrow { width: 0; height: 0; border-left: 3px solid transparent; border-right: 3px solid transparent; border-top: 4px solid #444444; }
         QToolBar#viewerToolbar QComboBox QAbstractItemView { background: #ffffff; color: #1a1a1a; border: 1px solid #b7b7b7; selection-background-color: #2f66c4; selection-color: #ffffff; font-size: 11px; }
-        QToolBar#viewerToolbar QLabel { font-size: 10px; }
+        QToolBar#viewerToolbar QLabel { color: #1a1a1a; font-size: 10px; }
         QToolButton { color: #1a1a1a; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 4px; }
         QToolButton:hover { background: #e2e8f0; border-color: #c5d0de; }
         QToolButton:pressed, QToolButton:checked { background: #d5e4f7; border-color: #8eadd4; }
@@ -1806,6 +1814,12 @@ void ViewerWindow::buildActions()
     m_seriesPopup->setMenu(new QMenu(m_seriesPopup));
     toolbar->addWidget(labeledViewerItem(toolbar, m_seriesPopup, QStringLiteral("Series")));
 
+    m_fusionCombo = new QComboBox(toolbar);
+    m_fusionCombo->setToolTip(QStringLiteral("Choose a series to fuse onto this image"));
+    m_fusionCombo->setFixedSize(140, 22);
+    m_fusionCombo->addItem(QStringLiteral("Off"));
+    toolbar->addWidget(labeledViewerItem(toolbar, m_fusionCombo, QStringLiteral("Fusion")));
+
     auto *annotView = new QWidget;
     annotView->setFixedWidth(124);
     auto *annotGrid = new QGridLayout(annotView);
@@ -1817,6 +1831,7 @@ void ViewerWindow::buildActions()
     auto *annotGroup = new QButtonGroup(annotView);
     for (int i = 0; i < 4; ++i) {
         auto *radio = new QRadioButton(annotLabels[i], annotView);
+        radio->setStyleSheet(QStringLiteral("QRadioButton { color: #1a1a1a; font-size: 10px; spacing: 2px; }"));
         radio->setChecked(annotLevels[i] == m_annotationLevel);
         annotGroup->addButton(radio);
         annotGrid->addWidget(radio, i % 2, i / 2);
@@ -1866,7 +1881,7 @@ void ViewerWindow::buildActions()
         {"ROI Tool - Click on small arrow to see others", ":/icons/Length.png", ImageViewport::ToolMode::Measure}
     };
     auto *toolGroup = new QButtonGroup(toolsView);
-    toolGroup->setExclusive(true);
+    toolGroup->setExclusive(false);
     for (int i = 0; i < 6; ++i) {
         auto *button = new QToolButton(toolsView);
         button->setObjectName(QStringLiteral("mouseTool"));
@@ -1908,6 +1923,8 @@ void ViewerWindow::buildActions()
     buttonRow->setContentsMargins(0, 0, 0, 0);
     m_leftToolRadio = new QRadioButton(QStringLiteral("Left Button"), toolsView);
     m_rightToolRadio = new QRadioButton(QStringLiteral("Right Button"), toolsView);
+    m_leftToolRadio->setStyleSheet(QStringLiteral("QRadioButton { color: #1a1a1a; font-size: 10px; spacing: 2px; }"));
+    m_rightToolRadio->setStyleSheet(QStringLiteral("QRadioButton { color: #1a1a1a; font-size: 10px; spacing: 2px; }"));
     m_leftToolRadio->setChecked(true);
     buttonRow->addWidget(m_leftToolRadio);
     buttonRow->addWidget(m_rightToolRadio);
@@ -1940,9 +1957,12 @@ void ViewerWindow::buildActions()
     }
     m_cobbAction = toolbar->addAction(QIcon(cobbIcon), QStringLiteral("Cobb"));
     m_cobbAction->setCheckable(true);
-    m_cobbAction->setChecked(m_displayCobb);
+    m_cobbAction->setChecked(false);
     m_cobbAction->setToolTip(QStringLiteral("Cobb's Angle"));
-    connect(m_cobbAction, &QAction::toggled, this, &ViewerWindow::setDisplayCobb);
+    connect(m_cobbAction, &QAction::triggered, this, [this]() {
+        setDisplayCobb(true);
+        applyToolMode(ImageViewport::ToolMode::Cobb);
+    });
 
     auto *roiButton = m_roiToolButton;
     auto *roiToolMenu = new QMenu(roiArrow);
@@ -1959,6 +1979,7 @@ void ViewerWindow::buildActions()
     };
     addRoi(QStringLiteral("Length"), QStringLiteral(":/icons/Length.png"), ImageViewport::ToolMode::Measure);
     addRoi(QStringLiteral("Angle"), QStringLiteral(":/icons/Angle.png"), ImageViewport::ToolMode::Angle);
+    addRoi(QStringLiteral("Cobb Angle"), QStringLiteral(":/icons/Angle.png"), ImageViewport::ToolMode::Cobb);
     addRoi(QStringLiteral("Rectangle"), QStringLiteral(":/icons/Rectangle.png"), ImageViewport::ToolMode::Rectangle);
     addRoi(QStringLiteral("Oval"), QStringLiteral(":/icons/Oval.png"), ImageViewport::ToolMode::Oval);
     addRoi(QStringLiteral("Text"), QStringLiteral(":/icons/Text.png"), ImageViewport::ToolMode::Text);
@@ -1974,7 +1995,6 @@ void ViewerWindow::buildActions()
     roiToolMenu->addSeparator();
     addRoi(QStringLiteral("Repulsor"), QStringLiteral(":/icons/Shutter.png"), ImageViewport::ToolMode::Repulsor);
     addRoi(QStringLiteral("Selector"), QStringLiteral(":/icons/ROISelector.png"), ImageViewport::ToolMode::Select);
-    addRoi(QStringLiteral("Cobb Angle"), QStringLiteral(":/icons/Angle.png"), ImageViewport::ToolMode::Cobb);
     addRoi(QStringLiteral("Loupe"), QStringLiteral(":/icons/Zoom.png"), ImageViewport::ToolMode::Loupe);
     connect(roiButton, &QToolButton::clicked, this, [this]() { applyToolMode(ImageViewport::ToolMode::Measure); });
 
@@ -2042,6 +2062,15 @@ void ViewerWindow::buildActions()
     connect(m_screenCapture, &ScreenCaptureSession::armedChanged, this, [this](bool on) {
         if (m_screenCaptureButton && m_screenCaptureButton->isChecked() != on)
             m_screenCaptureButton->setChecked(on);
+        if (!on) {
+            for (ViewerViewport *pane : m_panes) {
+                if (!pane)
+                    continue;
+                pane->setToolMode(m_toolMode);
+                pane->setRightToolMode(m_rightToolMode);
+            }
+            unsetCursor();
+        }
     });
     for (ViewerViewport *pane : m_panes)
         m_screenCapture->watch(pane);
@@ -2119,7 +2148,6 @@ void ViewerWindow::buildActions()
     toolbar->addWidget(labeledViewerItem(toolbar, orientView, QStringLiteral("Orientation")));
 
     auto *fusionView = new QWidget;
-    fusionView->setFixedWidth(186);
     fusionView->setFixedHeight(42);
     auto *fusionLayout = new QVBoxLayout(fusionView);
     fusionLayout->setContentsMargins(2, 0, 2, 0);
@@ -2128,8 +2156,9 @@ void ViewerWindow::buildActions()
     fusionTop->setContentsMargins(0, 0, 0, 0);
     fusionTop->setSpacing(4);
     auto *fusionMode = new QCheckBox(QStringLiteral("Mode:"), fusionView);
+    fusionMode->setToolTip(QStringLiteral("Turn thick slab on or off"));
     auto *slabPopup = new QComboBox(fusionView);
-    slabPopup->setFixedWidth(142);
+    slabPopup->setToolTip(QStringLiteral("Change Thick Slab mode"));
     slabPopup->addItem(QStringLiteral("Mean"), 1);
     slabPopup->addItem(QStringLiteral("MIP - Max Intensity Projection"), 2);
     slabPopup->addItem(QStringLiteral("MinIP - Min Intensity Projection"), 3);
@@ -2137,38 +2166,52 @@ void ViewerWindow::buildActions()
     slabPopup->addItem(QStringLiteral("Volume Rendering - Up"), 4);
     slabPopup->addItem(QStringLiteral("Volume Rendering - Down"), 5);
     slabPopup->setCurrentIndex(1);
+    // Horos shows the full mode title. Size the closed popup and its list to the longest name.
+    QFont slabFont = slabPopup->font();
+    slabFont.setPixelSize(10);
+    const QFontMetrics slabMetrics(slabFont);
+    int modeTextWidth = 0;
+    for (int i = 0; i < slabPopup->count(); ++i)
+        modeTextWidth = std::max(modeTextWidth, slabMetrics.horizontalAdvance(slabPopup->itemText(i)));
+    // The toolbar combo draws at 10 px, and the drop-down arrow needs room after the title.
+    const int slabPopupWidth = modeTextWidth + 48;
+    slabPopup->setFixedWidth(slabPopupWidth);
+    slabPopup->view()->setMinimumWidth(slabPopupWidth);
+    slabPopup->view()->setTextElideMode(Qt::ElideNone);
+    fusionMode->setFixedWidth(std::max(54, fusionMode->sizeHint().width()));
     fusionTop->addWidget(fusionMode);
-    fusionTop->addWidget(slabPopup, 1);
+    fusionTop->addWidget(slabPopup);
     fusionLayout->addLayout(fusionTop);
     auto *fusionBottom = new QHBoxLayout;
     fusionBottom->setContentsMargins(0, 0, 0, 0);
     fusionBottom->setSpacing(2);
     auto *thicknessLabel = new QLabel(QStringLiteral("20"), fusionView);
     thicknessLabel->setObjectName(QStringLiteral("slabThicknessLabel"));
-    thicknessLabel->setFixedSize(22, 16);
+    thicknessLabel->setFixedSize(28, 16);
     thicknessLabel->setAlignment(Qt::AlignCenter);
     thicknessLabel->setStyleSheet(QStringLiteral("font-size:10px;"));
     auto *mmLabel = new QLabel(QStringLiteral("0.0 mm"), fusionView);
     mmLabel->setObjectName(QStringLiteral("slabMmLabel"));
-    mmLabel->setFixedSize(54, 16);
+    mmLabel->setFixedSize(58, 16);
     mmLabel->setStyleSheet(QStringLiteral("font-size:10px;"));
     mmLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_fusionOpacitySlider = new QSlider(Qt::Horizontal, fusionView);
     m_fusionOpacitySlider->setRange(2, 128);
     m_fusionOpacitySlider->setValue(20);
     m_fusionOpacitySlider->setEnabled(false);
-    m_fusionOpacitySlider->setFixedWidth(120);
+    m_fusionOpacitySlider->setMinimumWidth(129);
+    m_fusionOpacitySlider->setToolTip(QStringLiteral("Thick slab thickness"));
     fusionBottom->addWidget(thicknessLabel);
     fusionBottom->addWidget(m_fusionOpacitySlider, 1);
     fusionBottom->addWidget(mmLabel);
     fusionLayout->addLayout(fusionBottom);
+    const int modeRowWidth = fusionMode->minimumWidth() + 4 + slabPopupWidth;
+    const int thicknessRowWidth = thicknessLabel->width() + 2 + 129 + 2 + mmLabel->width();
+    fusionView->setFixedWidth(std::max(230, std::max(modeRowWidth, thicknessRowWidth) + 4));
     m_slabCombo = new QComboBox(fusionView);
     m_slabCombo->hide();
     m_slabCombo->addItems({QStringLiteral("Off"), QStringLiteral("MIP 3"), QStringLiteral("MIP 5"), QStringLiteral("MIP 10"),
                            QStringLiteral("MinIP 5"), QStringLiteral("Mean 5")});
-    m_fusionCombo = new QComboBox(fusionView);
-    m_fusionCombo->hide();
-    m_fusionCombo->addItem(QStringLiteral("Off"));
     toolbar->addWidget(labeledViewerItem(toolbar, fusionView, QStringLiteral("Thick Slab")));
     auto applySlabMode = [this, fusionMode, slabPopup]() {
         if (!fusionMode->isChecked()) {
@@ -2198,7 +2241,12 @@ void ViewerWindow::buildActions()
         m_fusionOpacitySlider->setEnabled(on);
         applySlabMode();
     });
-    connect(slabPopup, &QComboBox::currentIndexChanged, this, [applySlabMode](int) { applySlabMode(); });
+    connect(slabPopup, &QComboBox::currentIndexChanged, this, [fusionMode, applySlabMode](int) {
+        if (!fusionMode->isChecked())
+            fusionMode->setChecked(true);
+        else
+            applySlabMode();
+    });
     connect(m_fusionOpacitySlider, &QSlider::valueChanged, this, [this, fusionMode, refreshThicknessLabels, applySlabMode](int) {
         refreshThicknessLabels();
         if (fusionMode->isChecked())
@@ -2211,10 +2259,13 @@ void ViewerWindow::buildActions()
     });
     refreshThicknessLabels();
     connect(m_fusionCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (m_fusionLoading)
+            return;
         const int seriesIndex = index <= 0 ? -1 : m_fusionCombo->itemData(index).toInt();
         if (seriesIndex < 0 || seriesIndex >= m_relatedSeries.size()) {
             clearFusion();
             updateOverlay();
+            releaseFusionDropdown();
             return;
         }
         if (!loadFusionSeries(seriesIndex)) {
@@ -2222,10 +2273,16 @@ void ViewerWindow::buildActions()
             m_fusionCombo->setCurrentIndex(0);
             clearFusion();
             updateOverlay();
+            releaseFusionDropdown();
             return;
         }
+        if (m_opacityCombo)
+            m_opacityCombo->setEnabled(true);
+        showFusionProgress(1, 1);
         updateFusionFrame();
         updateOverlay();
+        hideFusionProgress();
+        releaseFusionDropdown();
     });
     auto *spacer = new QWidget(toolbar);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -3397,29 +3454,94 @@ void ViewerWindow::clearFusion()
     m_fusionUnregistered = false;
     for (ViewerViewport *pane : m_panes)
         pane->setFusionImage(QImage(), 0.0);
+    if (m_fusionCombo) {
+        const QSignalBlocker blocker(m_fusionCombo);
+        m_fusionCombo->setCurrentIndex(0);
+    }
+    if (m_opacityCombo)
+        m_opacityCombo->setEnabled(false);
+}
+
+void ViewerWindow::showFusionProgress(int done, int total)
+{
+    if (!m_fusionProgress) {
+        m_fusionProgress = new QWidget(this);
+        m_fusionProgress->setObjectName(QStringLiteral("fusionProgress"));
+        m_fusionProgress->setFixedSize(280, 78);
+        m_fusionProgress->setStyleSheet(QStringLiteral(
+            "QWidget#fusionProgress { background: #ffffff; border: 1px solid #c5d0de; border-radius: 12px; }"
+            "QLabel { color: #1a1a1a; font-size: 12px; font-weight: 600; }"
+            "QProgressBar { background: #e7eef8; border: 0; border-radius: 6px; min-height: 12px; max-height: 12px; text-align: center; color: #1a1a1a; font-size: 10px; }"
+            "QProgressBar::chunk { background: #2f66c4; border-radius: 6px; }"));
+        auto *layout = new QVBoxLayout(m_fusionProgress);
+        layout->setContentsMargins(16, 12, 16, 12);
+        layout->setSpacing(8);
+        m_fusionProgressLabel = new QLabel(QStringLiteral("Fusing series"), m_fusionProgress);
+        m_fusionProgressLabel->setAlignment(Qt::AlignCenter);
+        m_fusionProgressBar = new QProgressBar(m_fusionProgress);
+        m_fusionProgressBar->setRange(0, 100);
+        m_fusionProgressBar->setTextVisible(true);
+        m_fusionProgressBar->setFormat(QStringLiteral("%p%"));
+        layout->addWidget(m_fusionProgressLabel);
+        layout->addWidget(m_fusionProgressBar);
+    }
+    const int safeTotal = std::max(1, total);
+    m_fusionProgressBar->setValue(std::clamp(int(std::lround(100.0 * done / safeTotal)), 0, 100));
+    m_fusionProgressLabel->setText(QStringLiteral("Fusing series  %1 / %2").arg(done).arg(safeTotal));
+    m_fusionProgress->move((width() - m_fusionProgress->width()) / 2, (height() - m_fusionProgress->height()) / 2);
+    m_fusionProgress->show();
+    m_fusionProgress->raise();
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+void ViewerWindow::hideFusionProgress()
+{
+    if (m_fusionProgress)
+        m_fusionProgress->hide();
+}
+
+void ViewerWindow::releaseFusionDropdown()
+{
+    if (!m_fusionCombo)
+        return;
+    m_fusionCombo->hidePopup();
+    m_fusionCombo->clearFocus();
 }
 
 bool ViewerWindow::loadFusionSeries(int seriesIndex)
 {
     const auto refuse = [this](const QString &reason) {
+        hideFusionProgress();
+        m_fusionLoading = false;
         QMessageBox::warning(this, QStringLiteral("Unable to fuse series"), reason);
         return false;
     };
+    if (m_fusionLoading)
+        return false;
+    m_fusionLoading = true;
+    const int frames = std::max(1, int(m_relatedSeries[seriesIndex].filePaths.size()));
+    showFusionProgress(0, frames);
+
     DicomImageReader reader;
     if (!reader.loadSeries(m_relatedSeries[seriesIndex].filePaths))
         return refuse(reader.errorString());
     if (!PlaneGrid::ofFrame(m_reader, 0).valid())
         return refuse(QStringLiteral("The open series has no position in the patient, so nothing can be placed on it."));
     QString error;
-    PatientVolume volume = PatientVolume::fromReader(reader, &error);
+    PatientVolume volume = PatientVolume::fromReader(reader, &error, [this](int done, int total) {
+        showFusionProgress(done, total);
+    });
     if (!volume.valid())
         return refuse(error);
     const bool sameSpace = PatientVolume::sameSpace(m_reader.tagValueAt(0, 0x0020, 0x0052), volume.frameOfReference());
+    hideFusionProgress();
     if (!sameSpace
         && QMessageBox::question(this, QStringLiteral("Series may not line up"),
                                  QStringLiteral("These two series were not scanned in the same position, so the overlay may be in the wrong place.\n\nShow it anyway?"),
-                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        m_fusionLoading = false;
         return false;
+    }
     m_fusionVolume = std::move(volume);
     m_fusionUnregistered = !sameSpace;
     m_fusionSeriesIndex = seriesIndex;
@@ -3431,6 +3553,7 @@ bool ViewerWindow::loadFusionSeries(int seriesIndex)
         m_fusionWindowCenter = reader.defaultWindowCenter();
         m_fusionWindowWidth = reader.defaultWindowWidth();
     }
+    m_fusionLoading = false;
     return true;
 }
 
@@ -3919,6 +4042,15 @@ void ViewerWindow::toggleFusion()
     }
     if (!ctViewer->loadFusionSeries(seriesIndex))
         return;
+    if (ctViewer->m_fusionCombo) {
+        const QSignalBlocker blocker(ctViewer->m_fusionCombo);
+        for (int i = 1; i < ctViewer->m_fusionCombo->count(); ++i) {
+            if (ctViewer->m_fusionCombo->itemData(i).toInt() == seriesIndex) {
+                ctViewer->m_fusionCombo->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
     ctViewer->m_fusionOpacity = 0.5;
     if (ctViewer->m_opacityCombo) {
         const QSignalBlocker blocker(ctViewer->m_opacityCombo);
@@ -3927,8 +4059,11 @@ void ViewerWindow::toggleFusion()
     }
     if (petViewer && petViewer->m_clutCombo && petViewer->m_clutCombo->currentIndex() == 0)
         petViewer->m_clutCombo->setCurrentIndex(2);
+    ctViewer->showFusionProgress(1, 1);
     ctViewer->updateFusionFrame();
     ctViewer->updateOverlay();
+    ctViewer->hideFusionProgress();
+    ctViewer->releaseFusionDropdown();
     ctViewer->raise();
     ctViewer->activateWindow();
 }
@@ -3989,6 +4124,8 @@ void ViewerWindow::exportMovie()
 
 void ViewerWindow::applyToolMode(ImageViewport::ToolMode mode)
 {
+    if (mode == ImageViewport::ToolMode::Cobb)
+        setDisplayCobb(true);
     if (m_editRightTool)
         m_rightToolMode = mode;
     else
@@ -4002,6 +4139,10 @@ void ViewerWindow::applyToolMode(ImageViewport::ToolMode mode)
     for (int i = 0; i < 6; ++i) {
         if (m_mouseToolButtons[i])
             m_mouseToolButtons[i]->setChecked(m_mouseToolModes[i] == shown);
+    }
+    if (m_cobbAction) {
+        const QSignalBlocker blocker(m_cobbAction);
+        m_cobbAction->setChecked(shown == ImageViewport::ToolMode::Cobb);
     }
 }
 
@@ -4745,8 +4886,8 @@ void ViewerWindow::showPaneContextMenu(const QPoint &globalPos, const QPoint &vi
         {"Dynamic Angle", ":/icons/DynamicAngle.png", ImageViewport::ToolMode::DynamicAngle, false},
         {"Perpendicular Lines", ":/icons/PerpendicularLines.png", ImageViewport::ToolMode::PerpendicularAxis, false},
         {"Repulsor", ":/icons/Shutter.png", ImageViewport::ToolMode::Repulsor, true},
-        {"Selector", ":/icons/ROISelector.png", ImageViewport::ToolMode::Select, false},
         {"Cobb Angle", ":/icons/Angle.png", ImageViewport::ToolMode::Cobb, false},
+        {"Selector", ":/icons/ROISelector.png", ImageViewport::ToolMode::Select, false},
         {"Loupe", ":/icons/Zoom.png", ImageViewport::ToolMode::Loupe, false},
     };
     for (const RoiItem &roi : rois) {
@@ -5187,17 +5328,13 @@ void ViewerWindow::setDisplayCobb(bool on)
 {
     m_displayCobb = on;
     QSettings().setValue(QStringLiteral("viewer/displayCobbAngle"), on);
-    if (m_cobbAction && m_cobbAction->isChecked() != on) {
-        const QSignalBlocker blocker(m_cobbAction);
-        m_cobbAction->setChecked(on);
-    }
     if (m_cobbDisplayAction && m_cobbDisplayAction->isChecked() != on) {
         const QSignalBlocker blocker(m_cobbDisplayAction);
         m_cobbDisplayAction->setChecked(on);
     }
     refreshAllPanes();
-    statusBar()->showMessage(on ? QStringLiteral("Cobb's angle on. Draw two Length lines.")
-                                : QStringLiteral("Cobb's angle off"), 2500);
+    statusBar()->showMessage(on ? QStringLiteral("Cobb Angle: click four points for the two lines.")
+                                : QStringLiteral("Cobb angle display off"), 2500);
 }
 
 void ViewerWindow::saveWorkspaceSr()
@@ -5373,7 +5510,7 @@ void ViewerWindow::runCommand(const QString &command)
     }
     if (command == QLatin1String("roi.cobb")) {
         setDisplayCobb(true);
-        applyToolMode(ImageViewport::ToolMode::Measure);
+        applyToolMode(ImageViewport::ToolMode::Cobb);
         return;
     }
     if (command == QLatin1String("roi.cobbDisplay")) {
@@ -5626,4 +5763,6 @@ void ViewerWindow::runCommand(const QString &command)
     }
     if (command == QLatin1String("petct"))
         openPetCtOrthogonal();
+    if (command == QLatin1String("fusion"))
+        toggleFusion();
 }
